@@ -43,9 +43,8 @@ class ProcessKwarg:
 
 class FixedValue(torch.nn.Module):
     """
-    Helper class for cases where the user can either input a fixed value or a callable.
-
-    (note: needs to be not just a callable but a module so that it can be stored in a ModuleDict)
+    A module that returns a fixed value, for arguments that accept either a fixed value or a learned module (e.g. a
+    decay). It has to be a module, not just a callable, so that it can go in a ``ModuleDict``.
     """
 
     def __init__(self, value: float):
@@ -90,7 +89,7 @@ class StateElement(torch.nn.Module):
 
 class Identity(nn.Module):
     """
-    Identity function
+    A module that returns its input unchanged.
     """
 
     def forward(self, input: Tensor) -> Tensor:
@@ -99,7 +98,7 @@ class Identity(nn.Module):
 
 class NoInputSequential(torch.nn.Sequential):
     """
-    Sequential but the first module takes no arguments
+    Like ``torch.nn.Sequential``, but the first module takes no input, e.g. a module that returns a parameter.
     """
 
     def forward(self) -> torch.Tensor:
@@ -111,7 +110,7 @@ class NoInputSequential(torch.nn.Sequential):
 
 class Bounded(nn.Module):
     """
-    Transforms input to fall within `value`, a tuple of (lower, upper)
+    A learned value constrained between ``lower`` and ``upper``, e.g. a decay between .95 and 1.
     """
 
     def __init__(self, lower: float, upper: float):
@@ -127,7 +126,7 @@ class Bounded(nn.Module):
 
 class Multi(nn.Module):
     """
-    Multiplies input by `value`
+    A module that multiplies its input by ``value``.
     """
 
     def __init__(self, value: torch.Tensor):

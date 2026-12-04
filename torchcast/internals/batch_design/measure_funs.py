@@ -17,7 +17,7 @@ class MeasureFun:
 
     def adjust_measure_mat(self, measure_mat: torch.Tensor, measured_mean: torch.Tensor) -> torch.Tensor:
         """
-        Apply the chain-rule for this measure-function to the measurement-matrix (the EKF linearization).
+        Applies the chain-rule for this measure-function to the measurement-matrix. This is the EKF linearization.
 
         :param measure_mat: The row(s) of the measurement matrix for this measure.
         :param measured_mean: The *input* to this measure-function, i.e. the measured-mean before it's applied.
@@ -39,13 +39,13 @@ class MeasureFun:
 
 class Sigmoid(MeasureFun):
     """
-    The sigmoid measure-function (e.g. for the binary measures of :class:`.BinomialFilter`).
+    The sigmoid measure-function, which maps a measure's measured-mean into (0, 1), e.g. for the binary measures of
+    :class:`.BinomialFilter`.
 
-    ``legacy_jacobian``: before v1.1.3, the EKF linearization of the sigmoid was (incorrectly) evaluated at the
-    post-sigmoid value, i.e. ``sigmoid'(sigmoid(z))`` rather than ``sigmoid'(z)``. Setting
-    ``my_model.measure_funs['my_measure'].legacy_jacobian = True`` reproduces that, for comparing results against the
-    previous behavior. Sigmoid objects unpickled from an earlier version don't have this attribute, and keep the
-    previous behavior. Will be removed in a future version.
+    Before v1.1.3, the EKF linearization of the sigmoid was wrongly evaluated at the post-sigmoid value, i.e.
+    ``sigmoid'(sigmoid(z))`` rather than ``sigmoid'(z)``. To compare results against that behavior, set
+    ``my_model.measure_funs['my_measure'].legacy_jacobian = True``. Sigmoid objects unpickled from an earlier version
+    don't have this attribute, so they keep the old behavior. ``legacy_jacobian`` will be removed in a future version.
     """
     aliases = ('sigmoid', 'ilogit', 'expit', 'inv_logit')
 
