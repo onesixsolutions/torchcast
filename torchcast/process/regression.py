@@ -12,19 +12,22 @@ from torchcast.process.utils import ProcessKwarg, StateElement, standardize_deca
 
 class LinearModel(Process):
     """
-    A process which takes a model-matrix of predictors, and each state corresponds to the coefficient on each.
+    Adds the effects of external predictors, as a regression whose coefficients are part of the state.
 
-    :param id: Unique identifier for the process
-    :param predictors: A sequence of strings with predictor-names.
-    :param measure: The name of the measure for this process.
-    :param fixed: By default, the regression-coefficients are assumed to be fixed: we are initially
-     uncertain about their value at the start of each series, but we gradually grow more confident. If
-     ``fixed=False`` then we continue to inject uncertainty at each timestep so that uncertainty asymptotes
-     at some nonzero value. This amounts to dynamic-regression where the coefficients evolve over-time. Note only
-     ``KalmanFilter`` (but not ``ExpSmoother``) supports this.
-    :param decay: By default, the coefficient-values will remain as the forecast horizon increases. An alternative is
-     to allow these to decay (i.e. pass ``True``). If you'd like more fine-grained control over this decay,
-     you can specify the min/max decay as a tuple (passing ``True`` uses a default value of ``(.98, 1.0)``).
+    :param id: A unique identifier for the process.
+    :param predictors: The names of the predictors. You pass their values to the model's ``forward()`` as a
+     ``(num_groups, num_timesteps, len(predictors))`` tensor (see ``model_mat_kwarg_name``).
+    :param measure: The name of the measure this process belongs to. Can be omitted if the model has one measure.
+    :param fixed: Whether the coefficients stay fixed over time. By default they do: we're uncertain about them at
+     the start of each series, and grow more confident as we see more data. With ``fixed=False``, they evolve over
+     time (dynamic regression), so their uncertainty levels off at a nonzero value. You can also pass the names of
+     the predictors whose coefficients are fixed. Only ``KalmanFilter`` supports evolving coefficients, not
+     ``ExpSmoother``.
+    :param decay: Makes the coefficients decay towards zero as the forecast horizon increases. ``True`` learns the
+     decay between .98 and 1; pass a tuple to set the bounds yourself. Default None (no decay).
+    :param model_mat_kwarg_name: The name of the ``forward()`` keyword-argument with the predictors. Default 'X'. If
+     several processes use the same name, you can give one of them its own tensor, as
+     ``{id}__{model_mat_kwarg_name}``.
     """
 
     def __init__(self,
@@ -90,33 +93,32 @@ class LinearModel(Process):
 
 class SaturatedLinearModel(LinearModel):
     """
-    Similar to :class:`.LinearModel`, except an additional ceiling state-element allows for saturating effects. That
-    is, if ``yhat = X @ state`` and in a normal linear model ``measured_mean = y_hat``, the saturated linear model
-    still has ``measured_mean = y_hat`` when far from the ceiling, but has ``measured_mean = ceiling`` when close.
+    Like :class:`.LinearModel`, but the predictors' effect saturates as it approaches a learned ceiling. It's
+    nonlinear, so the model uses the extended kalman filter.
 
-    The measurement-function this process uses is:
+    With ``yhat = X @ coefficients``, a plain linear model has ``measured_mean = yhat``. Here, ``measured_mean`` is
+    about ``yhat`` far below the ceiling, and about the ceiling when ``yhat`` is near or above it. The
+    measurement-function is:
 
     .. code-block:: text
 
         measured_mean = yhat - (1. / s) * softplus(s * (yhat - ceiling))
 
-    With yhat defined above and ``s`` being a sharpness parameter which is scaled to the inverse of the ceiling height,
-    so that, as the ceiling lowers, sharpness increases. This allows the ``yhat -> measured_mean`` relationship to be
-    consistent when yhat is far from the ceiling (i.e., the ceiling won't impact where yhat crosses the origin).
+    ``s`` is a sharpness parameter, scaled to the inverse of the ceiling's height, so the curve gets sharper as the
+    ceiling lowers. This keeps the relationship between ``yhat`` and ``measured_mean`` the same far below the ceiling,
+    i.e. the ceiling doesn't move where ``yhat`` crosses the origin.
 
-    :param id: Unique identifier for the process
-    :param predictors: A sequence of strings with predictor-names.
-    :param measure: The name of the measure for this process.
-    :param fixed: By default, the regression-coefficients are assumed to be fixed: we are initially
-     uncertain about their value at the start of each series, but we gradually grow more confident. See LinearModel.
-    :param fix_ceiling: Like ``fixed``, but for the ceiling state-element.
-    :param decay: See :class:`.LinearModel`
-    :param model_mat_kwarg_name: See :class:`.LinearModel`
-    :param ceiling_init_value: The initial value for the ceiling prior. Defaults to 1 +/- jitter. If your measure is
-     very much not centered and/or scaled, optimization could be improved by putting an informative guess here.
-    :param anchor: If we start with yhat near the ceiling and reduce it, ``anchor`` is the yhat value at which yhat
-     converges to ``measured_mean``. Typically, you want to leave this at zero, but that implicitly assumes your
-     predictors are centered.
+    :param id: A unique identifier for the process.
+    :param predictors: The names of the predictors.
+    :param measure: The name of the measure this process belongs to. Can be omitted if the model has one measure.
+    :param fixed: Whether the coefficients stay fixed over time. See :class:`.LinearModel`.
+    :param fix_ceiling: Like ``fixed``, but for the ceiling.
+    :param decay: See :class:`.LinearModel`.
+    :param model_mat_kwarg_name: See :class:`.LinearModel`.
+    :param ceiling_init_value: The initial value for the ceiling's prior. Defaults to 1, plus some jitter. If your
+     measure isn't centered or scaled, an informed guess here can speed up optimization.
+    :param anchor: The value of ``yhat`` at which ``measured_mean`` converges to ``yhat``, as ``yhat`` falls from
+     the ceiling. You usually want to leave this at zero, but that assumes your predictors are centered.
     """
     linear_measurement = False
     base_sharpness = 6.0

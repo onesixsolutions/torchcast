@@ -5,15 +5,17 @@ import torch
 
 class StateTuple:
     """
-    The state of a :class:`.StateSpaceModel` at a single timestep: a ``(num_groups, state_dim)`` mean and a
-    ``(num_groups, state_dim, state_dim)`` covariance. If the model has mixture components, also holds the
-    ``(num_groups, num_combos)`` combo-probabilities (``combo_probs``). If the model has ``adaptive_scaling``, also
-    holds the adaptive-scaler's state (``scaling``: a dict of ``(num_groups, ...)`` tensors, incl. the pending
-    ``'multiplier'`` for the next step), so that a forecast continued from this state matches one made in a single
-    pass.
+    Holds everything needed to continue a forecast from a single timestep, e.g. the output of
+    ``Predictions.get_state_at_times()``, passed as ``initial_state`` to :func:`StateSpaceModel.forward`.
 
-    Behaves like the tuple ``(mean, cov)`` -- e.g. ``mean, cov = state`` -- so it can be passed anywhere a
-    ``(mean, cov)`` tuple is accepted, such as the ``initial_state`` argument of :func:`StateSpaceModel.forward`.
+    It always has a ``(num_groups, state_dim)`` mean and a ``(num_groups, state_dim, state_dim)`` covariance. If the
+    model has mixture components, it also holds the ``(num_groups, num_combos)`` combo-probabilities
+    (``combo_probs``). If the model has ``adaptive_scaling``, it also holds the scaler's state (``scaling``), a dict
+    of ``(num_groups, ...)`` tensors that includes the pending ``'multiplier'`` for the next step. Carrying these
+    along makes a forecast continued from this state match one made in a single pass.
+
+    It behaves like the tuple ``(mean, cov)`` (e.g. ``mean, cov = state``), so it works anywhere a ``(mean, cov)``
+    tuple does.
     """
 
     def __init__(self,

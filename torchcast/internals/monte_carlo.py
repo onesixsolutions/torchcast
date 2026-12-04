@@ -8,12 +8,12 @@ import torch
 
 class FixedWhiteNoise:
     """
-    Fixed draws of standard-normal noise (e.g. a model's ``mc_sampling``, for its monte-carlo log-prob), so that a
-    monte-carlo loss is a deterministic function of the parameters.
+    Keeps a fixed set of standard-normal draws, so that a monte-carlo loss is a deterministic function of the
+    parameters. A model's ``mc_sampling`` is one of these, for its monte-carlo log-prob.
 
-    Without a ``random_state``, the draws are seeded from ``torch.initial_seed()`` -- the seed last set by
-    ``torch.manual_seed()`` (or a random one fixed for the process) -- so ``torch.manual_seed()`` before creating the
-    model makes them (and so a fit) reproducible.
+    Without a ``random_state``, the draws are seeded from ``torch.initial_seed()``. That's the seed last set by
+    ``torch.manual_seed()``, or else a random one fixed for the process. So calling ``torch.manual_seed()`` before
+    creating the model makes the draws, and so a fit, reproducible.
     """
     _random_state = None
 

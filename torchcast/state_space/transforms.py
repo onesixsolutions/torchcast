@@ -1,5 +1,5 @@
 """
-Transforms for mapping predictions from the scale a measure is modeled on (e.g. log) back to its original scale.
+Transforms let you model a measure on another scale (e.g. log), and map the predictions back to its original scale.
 """
 import math
 from typing import Optional, TYPE_CHECKING, Mapping, Union
@@ -15,24 +15,24 @@ if TYPE_CHECKING:
 
 class Transform(torch.nn.Module):
     """
-    Maps a measure from its original to the scale it's modeled on (and vice versa), e.g. for
-    ``Predictions.to_dataframe(transform=...)``.
+    Maps a measure between its original scale and the scale it's modeled on. You pass one to
+    ``TimeSeriesDataset.from_dataframe(transform=...)`` to transform the data before modeling, and to
+    ``Predictions.to_dataframe(transform=...)`` to map the predictions back.
 
-    Subclasses implement :func:`transform` (the transformation applied before modeling -- e.g. by
-    ``TimeSeriesDataset.from_dataframe(transform=...)``) and its inverse, :func:`inverse`, which must be elementwise and
-    monotonically increasing (so quantiles can be back-transformed directly). The back-transformed mean,
-    :func:`inverse_mean`, is ``E[inverse(Y)]`` where ``Y = mean + sqrt(var) * Z``, and ``Z`` is standard normal. This
-    is computed by gauss-hermite quadrature by default; subclasses can override ``_expected_inverse`` with a closed
+    Subclasses implement :func:`transform` and its inverse, :func:`inverse`. The inverse must be elementwise and
+    monotonically increasing, so that quantiles can be back-transformed directly. The back-transformed mean,
+    :func:`inverse_mean`, is ``E[inverse(Y)]`` where ``Y = mean + sqrt(var) * Z``, and ``Z`` is standard normal. By
+    default it's computed by gauss-hermite quadrature. Subclasses can override ``_expected_inverse`` with a closed
     form, or ``_noise_nodes`` to use a different distribution for ``Z`` (see :class:`SmearingTransform`).
 
-    :param bias_adjust: How much bias-adjustment to apply when back-transforming the mean, between 0 and 1. The
-     back-transformed mean is computed with the variance scaled by this: 1 (the default, ``None``) gives the mean of
-     the back-transformed distribution; 0 gives no bias-adjustment (i.e. the back-transformed median). Doesn't affect
-     intervals. For monte-carlo means (e.g. ``use_map=False`` for nonlinear measures), the variance of the sampled state
-     is scaled too. For a measure with mixture components, this can be a dictionary by regime: ``{component_id:
-     value}`` (``'__standard__'`` for the standard regime; regimes that aren't in it get 1) -- e.g. ``{'low': 0.}``
-     for the median of a low-outlier regime. (For a measure with a nonlinear measured-mean, a regime's value must be
-     0, or the same as its other regimes' nonzero values.) Ignored (with a warning) for
+    :param bias_adjust: How much to bias-adjust the back-transformed mean, between 0 and 1. We compute that mean with
+     the variance scaled by this value. 1 (the default, ``None``) gives the mean of the back-transformed
+     distribution, and 0 gives no bias-adjustment (the back-transformed median). It doesn't affect intervals. For
+     monte-carlo means (e.g. ``use_map=False`` for nonlinear measures), it scales the variance of the sampled state
+     too. For a measure with mixture components, it can be a dictionary by regime, ``{component_id: value}``, with
+     ``'__standard__'`` for the standard regime. Regimes that aren't in it get 1. For example, ``{'low': 0.}`` gives
+     the median of a low-outlier regime. For a measure with a nonlinear measured-mean, each regime's value must be 0,
+     or the same as the other regimes' nonzero values. It's ignored (with a warning) by
      ``Predictions.to_dataframe(derived=...)``, which back-transforms samples.
     """
     num_nodes: int = 32
@@ -51,9 +51,10 @@ class Transform(torch.nn.Module):
 
     def get_var_multi(self, regime: str = STANDARD_REGIME_ID) -> float:
         """
-        :param regime: For a measure with mixture components: the ``id`` of the regime (``'__standard__'``, or a
-         component's).
-        :return: The factor the variance is scaled by, for the back-transformed mean (see ``bias_adjust``).
+        Returns the factor that scales the variance for the back-transformed mean (see ``bias_adjust``).
+
+        :param regime: For a measure with mixture components, the ``id`` of the regime: ``'__standard__'``, or a
+         component's.
         """
         bias_adjust = self.bias_adjust
         if isinstance(bias_adjust, dict):
@@ -62,15 +63,17 @@ class Transform(torch.nn.Module):
 
     def transform(self, x: torch.Tensor) -> torch.Tensor:
         """
+        Maps values from the original scale to the modeled scale.
+
         :param x: Values on the original scale.
-        :return: Values on the modeled (transformed) scale.
         """
         raise NotImplementedError
 
     def inverse(self, x: torch.Tensor) -> torch.Tensor:
         """
-        :param x: Values on the modeled (transformed) scale.
-        :return: Values on the original scale.
+        Maps values from the modeled scale back to the original scale.
+
+        :param x: Values on the modeled scale.
         """
         raise NotImplementedError
 
@@ -80,16 +83,16 @@ class Transform(torch.nn.Module):
                      adjust_bias: bool = True,
                      regime: str = STANDARD_REGIME_ID) -> torch.Tensor:
         """
-        The mean on the original scale, ``E[inverse(Y)]``, for ``Y`` on the modeled scale with the given mean and
-        variance -- with the variance scaled by ``bias_adjust``, unless ``adjust_bias=False``.
+        Computes the mean on the original scale, ``E[inverse(Y)]``, for ``Y`` on the modeled scale with the given
+        mean and variance. The variance is scaled by ``bias_adjust`` first, unless ``adjust_bias=False``.
 
         :param mean: The mean of ``Y``.
-        :param var: The variance of ``Y``, same shape as ``mean`` (or broadcastable to it).
-        :param adjust_bias: Whether to apply ``bias_adjust`` (False: the mean of the back-transformed distribution,
-         whatever ``bias_adjust`` is).
+        :param var: The variance of ``Y``, with the same shape as ``mean`` or broadcastable to it.
+        :param adjust_bias: Whether to apply ``bias_adjust``. With False, you get the mean of the back-transformed
+         distribution, whatever ``bias_adjust`` is.
         :param regime: For a measure with mixture components, the ``id`` of the regime that ``mean`` and ``var`` are
-         for (``'__standard__'``, or a component's). Only matters for a transform whose noise-distribution
-         differs by regime (a :class:`SmearingTransform` from :func:`SmearingTransform.from_predictions`).
+         for: ``'__standard__'``, or a component's. It only matters for a transform whose noise-distribution differs
+         by regime, i.e. a :class:`SmearingTransform` from :func:`SmearingTransform.from_predictions`.
         :return: A tensor with the same shape as ``mean``.
         """
         return self._expected_inverse(mean, var * (self.get_var_multi(regime) if adjust_bias else 1.), regime=regime)
@@ -99,9 +102,12 @@ class Transform(torch.nn.Module):
                           var: torch.Tensor,
                           regime: str = STANDARD_REGIME_ID) -> torch.Tensor:
         """
-        ``E[inverse(mean + sqrt(var) * Z)]``, with ``Z`` from ``_noise_nodes``: by quadrature (in chunks, see
-        ``max_quadrature_size``). The hook for subclasses to override with a closed form (``inverse_mean`` applies
-        ``bias_adjust``, so they needn't).
+        Computes ``E[inverse(mean + sqrt(var) * Z)]`` by quadrature, with ``Z`` from ``_noise_nodes``. Subclasses
+        override this with a closed form where there is one. They don't need to handle ``bias_adjust``, since
+        ``inverse_mean`` applies it before calling this.
+
+        The quadrature's intermediates have one value per element per node, so it works in chunks to stay below
+        ``max_quadrature_size``.
         """
         z, w = self._noise_nodes(dtype=mean.dtype, device=mean.device, regime=regime)
         mean, var = torch.broadcast_tensors(mean, var)
@@ -119,8 +125,8 @@ class Transform(torch.nn.Module):
                      device: torch.device,
                      regime: str = STANDARD_REGIME_ID) -> tuple[torch.Tensor, torch.Tensor]:
         """
-        The distribution of the standardized noise ``Z`` (see ``_expected_inverse``), as nodes and weights: by
-        default, gauss-hermite quadrature for a standard normal (for every regime).
+        Returns the distribution of the standardized noise ``Z`` in ``_expected_inverse``, as nodes and weights. By
+        default, these are gauss-hermite quadrature nodes for a standard normal, for every regime.
 
         :return: A tuple of 1-D tensors: the nodes, and their weights (which sum to 1).
         """
@@ -148,9 +154,9 @@ class _IdentityTransform(Transform):
 
 class LogTransform(Transform):
     """
-    For a measure that was log-transformed before modeling.
+    Transforms a measure to the log scale for modeling, and back. The back-transformed mean is closed-form.
 
-    :param offset: A value to be added before transforming (e.g. to prevent passing zero to log) and removed after
+    :param offset: A value added before taking the log (e.g. so zeros can be logged), and removed after
      back-transforming.
     :param base: The base of the logarithm; defaults to e.
     :param bias_adjust: See :class:`Transform`.
@@ -185,11 +191,11 @@ class LogTransform(Transform):
 
 class BoxCoxTransform(Transform):
     """
-    For a measure that was Box-Cox transformed before modeling: ``(y ** lmbda - 1) / lmbda`` (``log(y)`` if
-    ``lmbda == 0``).
+    Applies the Box-Cox transform for modeling, ``(y ** lmbda - 1) / lmbda``, and maps back. With ``lmbda == 0``
+    it's ``log(y)``.
 
-    :param lmbda: The Box-Cox parameter. Must be non-negative: for negative values, the back-transformed mean of a
-     gaussian does not exist (it's infinite).
+    :param lmbda: The Box-Cox parameter. It must be non-negative, because for negative values the back-transformed
+     mean of a gaussian is infinite.
     :param bias_adjust: See :class:`Transform`.
     """
 
@@ -221,29 +227,29 @@ class BoxCoxTransform(Transform):
 
 class SmearingTransform(Transform):
     """
-    Wraps a base transform; back-transformed means use the empirical distribution of standardized residuals
-    instead of assuming the noise is gaussian (Duan's "smearing" estimator). Useful when the residuals on the modeled
-    scale have heavier (or lighter) tails, or skew, than a gaussian -- which the back-transformed mean is sensitive
-    to. Intervals are unaffected (they're still the model's gaussian quantiles, back-transformed).
+    Makes the back-transformed mean robust to non-gaussian residuals, by using their empirical distribution instead
+    of assuming gaussian noise (Duan's "smearing" estimator). Use it when the residuals on the modeled scale have
+    heavier or lighter tails, or more skew, than a gaussian, since the back-transformed mean is sensitive to that.
+    Intervals are unaffected: they're still the model's gaussian quantiles, back-transformed. Usually you'd create one
+    with :func:`from_predictions`.
 
-    The mean is ``sum_i w_i * inverse(mean + sqrt(var) * z_i)``, where ``z_i`` are standardized residuals: residuals
-    divided by the predicted standard-deviation, e.g. from the model's (1-step-ahead) predictions on its training
-    data. They're *not* re-standardized, so if the predicted variance is too small (large) on average, the smearing
-    corrects for that too. See :func:`from_predictions`.
+    The mean is ``sum_i w_i * inverse(mean + sqrt(var) * z_i)``, where ``z_i`` are standardized residuals, i.e.
+    residuals divided by the predicted standard-deviation. Typically they come from the model's 1-step-ahead
+    predictions on its training data. We don't re-standardize them, so if the predicted variance is too small (or
+    large) on average, the smearing corrects for that too.
 
-    For a measure with mixture components, each regime has its own mean and variance (a component's regime is the
-    standard one, offset, with extra variance); ``residuals`` are used for every regime -- except components with their
-    own, in ``component_residuals`` (see :func:`from_predictions`, which smears each regime with its own residuals).
+    For a measure with mixture components, each regime has its own mean and variance. ``residuals`` are used for
+    every regime, except for components that have their own in ``component_residuals``.
 
-    :param base: The transform that was applied before modeling, e.g. :class:`LogTransform`. Its ``bias_adjust``
-     (which scales ``var`` above) is used.
+    :param base: The transform that was applied before modeling, e.g. :class:`LogTransform`. We use its
+     ``bias_adjust``, which scales ``var`` above.
     :param residuals: A 1-D tensor of standardized residuals. Non-finite values are dropped.
-    :param weights: Optional weights for the residuals (e.g. the probability that each came from the standard
-     regime of a mixture measure).
-    :param num_nodes: The residuals' (weighted) empirical distribution is summarized by this many quantiles (so the
-     cost doesn't grow with the number of residuals). If there are fewer residuals than this, they're used directly.
-    :param component_residuals: Optionally, for mixture components with their own standardized residuals:
-     ``{component_id: (residuals, weights)}`` (``weights`` can be None), used for that component's regime.
+    :param weights: Optional weights for the residuals, e.g. the probability that each came from the standard
+     regime of a mixture measure.
+    :param num_nodes: We summarize the residuals' weighted distribution by this many quantiles, so the cost doesn't
+     grow with the number of residuals. If there are fewer residuals than this, we use them directly.
+    :param component_residuals: Optional residuals for some mixture components' regimes, as
+     ``{component_id: (residuals, weights)}``. ``weights`` can be None.
     """
 
     def __init__(self,
@@ -297,20 +303,20 @@ class SmearingTransform(Transform):
                          measure: str,
                          num_nodes: int = 100) -> 'SmearingTransform':
         """
-        Create from the standardized residuals of predictions for ``measure`` -- typically 1-step-ahead
-        predictions on the training data.
+        Creates a :class:`SmearingTransform` from the standardized residuals of ``predictions`` for ``measure``.
+        Typically these are 1-step-ahead predictions on the training data.
 
-        For a measure with mixture components, each regime is smeared with its own residuals: each observation's
-        residual standardized by that regime's predicted mean and variance, and weighted by the probability (given the
-        observation) that it came from that regime. So a component's back-transformed mean uses the residuals
-        attributed to it -- rather than e.g. a lognormal mean, which is sensitive to a large component variance.
-        (With few observations attributed to a component, this is correspondingly noisy; a component with none uses
-        the standard regime's.)
+        For a measure with mixture components, each regime is smeared with its own residuals. Each observation's
+        residual is standardized by that regime's predicted mean and variance, and weighted by the probability that
+        the observation came from that regime. So a component's back-transformed mean uses the residuals attributed
+        to it. This avoids e.g. a lognormal mean, which is sensitive to a large component variance. With few
+        observations attributed to a component, its smearing is correspondingly noisy. A component with none uses the
+        standard regime's residuals.
 
         :param base: See :class:`SmearingTransform`.
         :param predictions: A :class:`.Predictions` object.
-        :param y: The observations, laid out like the input to the model (``(num_groups, num_timesteps,
-         num_measures)``); can have fewer timesteps than ``predictions``.
+        :param y: The observations, laid out like the input to the model, ``(num_groups, num_timesteps,
+         num_measures)``. It can have fewer timesteps than ``predictions``.
         :param measure: The measure.
         :param num_nodes: See :class:`SmearingTransform`.
         :return: A :class:`SmearingTransform`.
