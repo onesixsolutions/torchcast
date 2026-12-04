@@ -422,8 +422,8 @@ class BinomialPredictions(Predictions):
         """
         Gaussian measures are sampled as usual (their observation noise is uncorrelated with the binary measures');
         binary measures are sampled from a binomial, then (like the rest of ``BinomialPredictions``) returned as
-        proportions. (The binomial draws are always monte-carlo from ``generator``, independent across rows, even with
-        ``shared_noise`` or ``draws``.)
+        proportions. The binomial draws always come from ``generator``, independent across rows, even with
+        ``shared_noise`` or ``draws``.
         """
         all_measures = list(self.measurement_model.measures)
         if measures is None:

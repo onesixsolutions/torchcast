@@ -35,14 +35,14 @@ if TYPE_CHECKING:
 # ``Predictions._output_generator``). The largest seed used for the draws of the state (one more is used for the draws
 # given the state):
 _MAX_OUTPUT_SEED = 2 ** 31 - 3
-# the default number of samples for sample-based outputs (rounded up to 1024, a power of 2, for quasi-monte-carlo):
+# the default number of samples for sample-based outputs. Quasi-monte-carlo rounds it up to 1024, a power of 2.
 _DEFAULT_NUM_SAMPLES = 1000
-# sample-based outputs draw their noise by randomized quasi-monte-carlo (scrambled Sobol; see
-# ``Predictions._output_uniforms``). Not part of the API: only for debugging, e.g. to reproduce outputs from before
-# quasi-monte-carlo was added, setting this to False restores those plain monte-carlo draws.
+# sample-based outputs draw their noise by randomized quasi-monte-carlo (see ``Predictions._output_uniforms``). This
+# flag isn't part of the API. It's for debugging: setting it to False restores the plain monte-carlo draws used before
+# quasi-monte-carlo was added, e.g. to reproduce a saved model's old outputs.
 _QMC_OUTPUTS = True
-# sobol uniforms are clamped this far from 0 and 1 before the inverse normal cdf (torch's sobol points are on a grid
-# of 2 ** -30, and a scrambled point can be exactly 0):
+# sobol uniforms are clamped this far from 0 and 1 before the inverse normal cdf, which is infinite at both. torch's
+# sobol points lie on a grid of 2 ** -30, and a scrambled point can be exactly 0.
 _SOBOL_EPS = 2. ** -32
 # sample-based outputs are computed in chunks of groups, so that their samples have at most about this many elements
 # (~64MB per tensor in float32). since their noise is shared across rows, the results don't depend on the chunking.
@@ -58,26 +58,28 @@ class Predictions:
     filtering/forecasting, the predicted (prior) states, before that timestep's update; for :func:`.simulate`, the
     simulated states. (``update_means`` and ``update_covs``, if included, are the states after each update.)
 
-    **Sample-based outputs** -- the monte-carlo means (``means``, ``get_means()``, ``to_dataframe()``) and intervals of
-    measures with a nonlinear measured-mean, ``to_dataframe(derived=...)``, and the states dataframe of nonlinear
-    models -- average over draws of the state (and, given it, of the regime and the observation noise). Since they're
-    per-row summaries, these draws are shared across groups and timesteps: so each row's estimate is valid, but their
-    errors are correlated -- e.g. a sum over groups doesn't average them out.
+    **Sample-based outputs.** Some outputs have no closed form, so they're averaged over draws of the state. These are
+    the monte-carlo means and the intervals of measures with a nonlinear measured-mean, ``to_dataframe(derived=...)``,
+    and the states dataframe of nonlinear models. Given each draw of the state, they also draw the regime and the
+    observation noise where they need them. Each row's estimate is a summary of that row alone, so the same draws are
+    used for every group and timestep. This means each row's estimate is valid, but the rows' errors are correlated.
+    For example, summing the means over groups doesn't average their errors out.
 
-    The draws are randomized quasi-monte-carlo. The draws for one row are low-dimensional (one per dimension of the
-    sampled measured-mean, plus one uniform for the regime and two per measure for the observation noise), so they're
-    one scrambled Sobol sequence over those dimensions, mapped to standard-normals by the inverse cdf, and scrambled
-    with these predictions' seed (see ``to_dataframe(generator=...)``), so they're reproducible. Sobol points fill the
-    space more evenly than random ones, so the error shrinks faster with the number of samples: for smooth functions
-    of the draws (e.g. the mean of a sigmoid, or of an exponential) it can be 100x smaller than plain monte-carlo's at
-    the same number; less for quantiles (the intervals) and for outputs with discrete draws (the regime, whose effect
-    is discontinuous) -- see ``benchmarks/output_sampling.py``. Binomial draws (for ``derived`` quantities of binary
-    measures) are monte-carlo, independent across rows. Sobol points are balanced in sets of powers of 2, so
-    ``num_samples`` is rounded up to one (e.g. the default 1000 to 1024).
+    These draws use randomized quasi-monte-carlo (a scrambled Sobol sequence) rather than plain random numbers. Sobol
+    points fill the space more evenly than random points, so the error shrinks faster as ``num_samples`` grows. For a
+    smooth function of the draws, like the mean of a sigmoid or of an exponential, the error can be 100x smaller than
+    plain monte-carlo's at the same number of samples. The gain is smaller for the intervals, since a quantile is less
+    smooth, and for outputs that draw a regime, since a regime's effect jumps. ``benchmarks/output_sampling.py`` has the
+    measurements. The scrambling comes from these predictions' seed (see ``to_dataframe(generator=...)``), so the
+    outputs are reproducible.
 
-    This doesn't apply to :func:`sample`, which is plain monte-carlo: its draws can be independent across rows (for
-    aggregating), and they're used for quantities across many measures, or (with :func:`StateSpaceModel.simulate`)
-    timesteps -- too many dimensions for quasi-monte-carlo to help.
+    Sobol points are only evenly spread in sets whose size is a power of 2, so ``num_samples`` is rounded up to one.
+    The default of 1000 becomes 1024. Binomial draws, for ``derived`` quantities of binary measures, are still plain
+    monte-carlo.
+
+    :func:`sample` is still plain monte-carlo too. Its draws can be independent across rows, which you want when
+    aggregating samples. Its samples also span many measures and, with :func:`StateSpaceModel.simulate`, many
+    timesteps, which is too many dimensions for quasi-monte-carlo to help.
     """
     _means = None
     _covs = None
@@ -583,13 +585,13 @@ class Predictions:
         :param num_samples: The number of monte-carlo samples, for the outputs that need them: the means (with
          ``use_map=False`` or a ``transform``) and intervals of measures with a nonlinear measured-mean, ``derived``,
          and ``type='states'``/``'observed_states'`` for nonlinear models. (Separate from the model's
-         ``mc_sampling``, which is only for the log-prob, in training.) The samples are quasi-monte-carlo (see the class
-         docstring), so this is rounded up to a power of 2 (e.g. 1000 to 1024).
+         ``mc_sampling``, which is only for the log-prob, in training.) It's rounded up to a power of 2, since the
+         samples are quasi-monte-carlo (see the class docstring).
         :param generator: An optional :class:`torch.Generator` for those samples. By default, their seed comes from
          ``torch.initial_seed()`` -- the seed last set by ``torch.manual_seed()``, which makes them reproducible, or
          else a random one fixed for the process -- so repeated calls agree. With a ``generator``, this call draws its
-         seed from the ``generator`` instead (leaving the predictions' own seed as it was). The seed sets the
-         scrambling of the samples' Sobol sequence.
+         seed from the ``generator`` instead (leaving the predictions' own seed as it was). The seed sets how the
+         samples' Sobol sequence is scrambled.
         """
         if generator is not None:
             with self._output_seed_from(generator):
@@ -1404,8 +1406,8 @@ class Predictions:
         :param means: A ``(num_samples, num_rows, num_measures)`` tensor of measured-means.
         :param observation_measures: The measures whose observations to sample (the others' observations are their
          means); or None to skip the observations.
-        :param draws: Optionally, pre-drawn shared noise (see ``_output_draws_given_state``), used instead of
-         ``generator`` (except for binomial draws). Requires ``shared_noise``.
+        :param draws: Shared noise from ``_output_draws_given_state``, to use instead of drawing from ``generator``.
+         Binomial draws still use ``generator``. Requires ``shared_noise``.
         :return: The means (with the regimes' offsets), the per-sample variances added to the diagonal of
          ``measure_covs`` (or None), the observations (or None), and the drawn regime-combos (or None).
         """
@@ -1463,8 +1465,8 @@ class Predictions:
 
         :param shared_noise: If True, the draws use the same uniforms for every row (inverting each row's cdf of the
          combo-probabilities); otherwise they're independent.
-        :param draws: Optionally, pre-drawn shared noise (see ``_output_draws_given_state``): its ``'regime'``
-         uniforms are used instead of ``generator``. Requires ``shared_noise``.
+        :param draws: Shared noise from ``_output_draws_given_state``. If given, its ``'regime'`` uniforms are used
+         instead of drawing from ``generator``. Requires ``shared_noise``.
         """
         num_samples = means.shape[0]
         # (num_combos, num_measures):
@@ -1499,8 +1501,8 @@ class Predictions:
         per-sample covariance nor a per-sample cholesky.
 
         :param shared_noise: If True, the same standard-normal noise for every row; otherwise independent.
-        :param draws: Optionally, pre-drawn shared noise (see ``_output_draws_given_state``): its ``'noise'`` and
-         ``'noise2'`` columns for these measures are used instead of ``generator``. Requires ``shared_noise``.
+        :param draws: Shared noise from ``_output_draws_given_state``. If given, the ``'noise'`` and ``'noise2'``
+         columns for these measures are used instead of drawing from ``generator``. Requires ``shared_noise``.
         """
         if draws is not None and not shared_noise:
             raise ValueError("`draws` requires `shared_noise=True`.")
@@ -1978,7 +1980,10 @@ class Predictions:
             self._output_seed = previous
 
     def _num_output_draws(self, num_samples: int) -> int:
-        """The number of draws for ``num_samples`` samples: with quasi-monte-carlo, rounded up to a power of 2."""
+        """
+        Gives the number of draws to make when asked for ``num_samples``. Quasi-monte-carlo rounds it up to a power of
+        2, since Sobol points are only evenly spread in sets of that size.
+        """
         num_samples = int(num_samples)
         if num_samples < 1:
             raise ValueError(f"`num_samples` must be positive, got {num_samples}.")
@@ -1986,18 +1991,19 @@ class Predictions:
 
     def _output_uniforms(self, num_samples: int) -> torch.Tensor:
         """
-        For quasi-monte-carlo: a ``(num_samples, dim)`` scrambled Sobol sequence (float64, on the cpu), scrambled with
-        these predictions' seed, with all the (shared) uniforms that one sample of a sample-based output needs:
+        Draws every uniform that the sample-based outputs need, as one scrambled Sobol sequence. Each row of the
+        result is one sample, and the same samples are used for every group and timestep. The sequence is scrambled
+        with these predictions' seed, and returned as float64 on the cpu.
 
-        - the first ``extended_measure_mat.shape[1]`` columns, for the state (see ``_get_measured_mean_samples``);
-        - one for the regime (shared by the measures: draws of the regime-combo are joint; the intervals, which draw
-          each measure's regime from its marginal, only need each measure's marginal to be right);
-        - two per measure, for the observation noise (see ``_sample_observations``; the intervals use the first).
+        The columns are the dimensions of one sample. The first ``extended_measure_mat.shape[1]`` are for the state
+        (see ``_get_measured_mean_samples``). They come first because a Sobol sequence's first dimensions are its most
+        evenly spread. The next column is the regime's uniform. The measures share it, because a regime-combo is drawn
+        jointly. The intervals draw each measure's regime separately, but they only need each measure's marginal to
+        be right, so sharing is fine there too. The last two columns per measure are for the observation noise (see
+        ``_sample_observations``), and the intervals only use the first.
 
-        These are the dimensions of one sample, for one row: since the draws are shared across rows (and timesteps),
-        that's the dimension of the integrand. The state's dimensions come first, since a Sobol sequence's first
-        dimensions are its most uniform. The draws of the state and the draws given the state come from this one
-        sequence, so that they're jointly well spread (two sequences scrambled with different seeds wouldn't be).
+        The state and everything drawn given it come from this one sequence, so that they're evenly spread jointly.
+        Two sequences scrambled with different seeds wouldn't be.
 
         :param num_samples: A power of 2 (see ``_num_output_draws``).
         """
@@ -2007,10 +2013,13 @@ class Predictions:
 
     def _output_state_noise(self, num_samples: int) -> torch.Tensor:
         """
-        The standard-normal noise for the sample-based outputs' draws of the state: ``(num_draws, dim)``, shared across
-        rows, with ``num_draws`` from ``_num_output_draws`` and ``dim`` the extended dimensions of
-        ``_get_measured_mean_samples``. From these predictions' seed, by quasi-monte-carlo (or, for debugging,
-        monte-carlo: see ``_QMC_OUTPUTS``).
+        Draws the standard-normal noise that sample-based outputs turn into draws of the state. Pass it as
+        ``white_noise`` to ``_get_output_samples``. It's shared across rows, and has one column per extended dimension
+        of ``_get_measured_mean_samples``.
+
+        The noise comes from these predictions' seed, so repeated calls agree. It's quasi-monte-carlo, from the first
+        columns of ``_output_uniforms``, unless ``_QMC_OUTPUTS`` is off for debugging. The number of rows is
+        ``_num_output_draws(num_samples)``.
         """
         em_dim = self.measurement_model_flat.extended_measure_mat.shape[1]
         to = {'dtype': self.state_means.dtype, 'device': self.state_means.device}
@@ -2021,12 +2030,15 @@ class Predictions:
 
     def _output_draws_given_state(self, num_samples: int) -> Optional[dict[str, torch.Tensor]]:
         """
-        The (shared) draws given the state, the continuation of ``_output_state_noise``'s Sobol
-        points: ``{'regime': (num_samples,) uniforms, 'noise': (num_samples, num_measures) standard-normals, 'noise2':
-        another (num_samples, num_measures)}``. Or None with ``_QMC_OUTPUTS=False`` (for debugging): callers then draw
-        monte-carlo noise from ``_output_generator(state=False)``.
+        Draws the noise that sample-based outputs need given each draw of the state: the regime and the observation
+        noise. These come from the same Sobol points as ``_output_state_noise``, in the columns after the state's, so
+        each draw here lines up with the matching draw of the state.
 
-        :param num_samples: The number of draws of the state (a power of 2, for quasi-monte-carlo).
+        It returns a dict. ``'regime'`` holds ``(num_samples,)`` uniforms. ``'noise'`` and ``'noise2'`` each hold
+        ``(num_samples, num_measures)`` standard-normals. When ``_QMC_OUTPUTS`` is off for debugging, it returns None
+        instead, and callers draw monte-carlo noise from ``_output_generator(state=False)``.
+
+        :param num_samples: The number of draws of the state. With quasi-monte-carlo, it's a power of 2.
         """
         if not _QMC_OUTPUTS:
             return None
@@ -2106,14 +2118,15 @@ class Predictions:
         for users -- :func:`sample`, and sample-based outputs (monte-carlo means and intervals, ``derived``). (The
         log-prob calls ``_get_measured_mean_samples`` directly, with the model's fixed ``mc_white_noise``.)
 
-        :param generator: For the noise: :func:`sample`'s (None: torch's global random state).
+        :param generator: The generator to draw the noise from, if ``white_noise`` isn't given. :func:`sample` passes
+         its own, which may be None to use torch's global random state.
         :param shared_noise: If True (the default), the same noise for every row; otherwise independent.
         :param deviation_scales: One per measure: scales its (sampled) deviations from its mean, before any
          nonlinearity -- so each measure's samples are from the state with that part of its variance scaled by the
          square, from the same draws.
-        :param white_noise: Optionally, the standard-normal noise, instead of drawing it from ``generator``: e.g.
-         ``_output_state_noise()``, for sample-based outputs (with these predictions' seed, so that repeated calls
-         agree; and quasi-monte-carlo). Its number of samples is used.
+        :param white_noise: Standard-normal noise to use instead of drawing it from ``generator``. Sample-based
+         outputs pass ``_output_state_noise()``, so that repeated calls agree. When given, its number of samples
+         overrides ``num_samples``.
         :return: A ``(num_samples, num_rows, num_measures)`` tensor.
         """
         if white_noise is None:
@@ -2347,11 +2360,13 @@ def _next_power_of_2(n: int) -> int:
 
 def _scrambled_sobol(num_samples: int, dim: int, seed: int) -> torch.Tensor:
     """
-    The first ``num_samples`` points of a scrambled Sobol sequence (randomized quasi-monte-carlo): a
-    ``(num_samples, dim)`` float64 tensor (on the cpu) of uniforms, each column marginally uniform, scrambled with
-    ``seed``. ``num_samples`` must be a power of 2: the first ``2 ** m`` points are balanced (each of the ``2 ** m``
-    equal intervals of a column has exactly one point, and likewise for boxes in 2+ columns, up to a quality
-    parameter); a subset of them isn't.
+    Draws ``num_samples`` uniforms in ``dim`` dimensions that are spread more evenly than random ones. They're the
+    first points of a Sobol sequence, scrambled with ``seed`` so that each point is still uniform. The result is a
+    ``(num_samples, dim)`` float64 tensor on the cpu.
+
+    ``num_samples`` must be a power of 2, because only then are the points balanced. With ``2 ** m`` points, each of
+    the ``2 ** m`` equal intervals of a column has exactly one point. Boxes in several columns are balanced in a
+    similar, slightly weaker way. A number of points in between doesn't have this property.
     """
     if num_samples < 1 or num_samples & (num_samples - 1):
         raise ValueError(f"Expected `num_samples` to be a power of 2, got {num_samples}.")
@@ -2360,7 +2375,7 @@ def _scrambled_sobol(num_samples: int, dim: int, seed: int) -> torch.Tensor:
 
 
 def _uniform_to_normal(uniforms: torch.Tensor) -> torch.Tensor:
-    """Standard-normals by the inverse cdf, with the uniforms clamped away from 0 and 1."""
+    """Turns uniforms into standard-normals by the inverse cdf. It clamps them away from 0 and 1 first."""
     return torch.special.ndtri(uniforms.clamp(_SOBOL_EPS, 1 - _SOBOL_EPS))
 
 

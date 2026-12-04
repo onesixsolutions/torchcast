@@ -1,6 +1,7 @@
 """
-Tests for how sample-based outputs draw their noise: randomized quasi-monte-carlo (scrambled Sobol). (Accuracy vs.
-ground-truth is tested in test_nonlinear.py; see ``benchmarks/output_sampling.py`` for a comparison with monte-carlo.)
+Tests how sample-based outputs draw their noise, which is randomized quasi-monte-carlo (scrambled Sobol). Accuracy
+against ground truth is tested in test_nonlinear.py, and ``benchmarks/output_sampling.py`` compares against
+monte-carlo.
 """
 import math
 from unittest import mock

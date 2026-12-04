@@ -1,11 +1,12 @@
 """
-Compare the sampling behind torchcast's sample-based prediction outputs, randomized quasi-monte-carlo (scrambled
-Sobol), with plain monte-carlo (the draws before quasi-monte-carlo was added, via the private debugging flag
-``torchcast.state_space.predictions._QMC_OUTPUTS``).
+Measures how much more accurate torchcast's sample-based prediction outputs are with randomized quasi-monte-carlo
+(scrambled Sobol) than with plain monte-carlo. Plain monte-carlo is what they used before, and the private debugging
+flag ``torchcast.state_space.predictions._QMC_OUTPUTS`` restores it.
 
-On synthetic data, for a few realistic outputs, at equal sample counts: the error vs. a high-sample reference, for each
-group and timestep (``row``), and for the sum over groups at each timestep (``aggregate``) -- which matters because the
-draws are shared across groups, so their monte-carlo error doesn't average out in a sum.
+It builds a few models on synthetic data, with hand-set parameters. It compares each output, at equal sample counts,
+to a high-sample reference. It measures the error for each group and timestep (``row``), and for the sum over groups at
+each timestep (``aggregate``). The aggregate matters because the draws are shared across groups, so their error
+doesn't average out in a sum.
 
 The outputs (``model.quantity``):
 
@@ -76,9 +77,9 @@ NUM_OBSERVED, NUM_FORECAST = 26, 13
 
 def make_binomial_predictions(num_groups: int = NUM_GROUPS) -> Predictions:
     """
-    A binary measure (``visit``) and a log-scale measure (``log_spend``, only observed with a visit) with a 'quick'
-    mixture component (a low-spend regime) and two latent classes with different rates of it. Forecasts, so that the
-    state's uncertainty grows.
+    Builds forecasts from a model with a binary measure (``visit``) and a log-scale measure (``log_spend``). Spend is
+    only observed with a visit. A 'quick' mixture component gives a low-spend regime, and two latent classes have
+    different rates of it. The forecasts let the state's uncertainty grow.
     """
     torch.manual_seed(2026)
     group_logit = torch.randn(num_groups, 1) * 1.5
@@ -109,8 +110,8 @@ def make_binomial_predictions(num_groups: int = NUM_GROUPS) -> Predictions:
 
 def make_sigmoid_predictions(num_groups: int = NUM_GROUPS) -> Predictions:
     """
-    A measure with a nonlinear (sigmoid) measured-mean, gaussian noise, and a 'low' mixture component; modeled on the
-    log scale (so it's back-transformed with ``LogTransform``).
+    Builds predictions for one measure with a sigmoid measured-mean, gaussian noise, and a 'low' mixture component. The
+    measure is modeled on the log scale, so outputs back-transform it with ``LogTransform``.
     """
     torch.manual_seed(2027)
     y = torch.sigmoid(torch.randn(num_groups, 1) + torch.randn(num_groups, NUM_OBSERVED).cumsum(1) * .2)
@@ -132,7 +133,7 @@ def make_sigmoid_predictions(num_groups: int = NUM_GROUPS) -> Predictions:
 
 
 def get_outputs(binomial: Predictions, sigmoid: Predictions, num_samples: int) -> dict[str, np.ndarray]:
-    """Each output as a ``(num_groups, num_timesteps)`` array, using the predictions' current seed and sampling."""
+    """Computes each output as a ``(num_groups, num_timesteps)`` array, with the predictions' current seed."""
 
     def pivot(df: pd.DataFrame, measure: str, col: str) -> np.ndarray:
         return df.query(f"measure == '{measure}'").pivot(index='group', columns='time', values=col).values
@@ -160,7 +161,7 @@ def get_outputs(binomial: Predictions, sigmoid: Predictions, num_samples: int) -
 
 @contextlib.contextmanager
 def monte_carlo_regimes():
-    """QMC, but with monte-carlo uniforms for the regime (to isolate what QMC does for the discrete draws)."""
+    """Swaps monte-carlo uniforms in for the regime's draws, to isolate what QMC gains on those discrete draws."""
     original = Predictions._output_draws_given_state
 
     def patched(self, num_samples):
@@ -178,7 +179,7 @@ def get_outputs_for(binomial: Predictions,
                     method: str,
                     num_samples: int,
                     seed: int) -> dict[str, np.ndarray]:
-    """``get_outputs`` with ``method`` ('qmc', 'mc', or 'qmc-mc-regime') and output-seed ``seed``."""
+    """Runs ``get_outputs`` with the sampling ``method`` ('qmc', 'mc', or 'qmc-mc-regime') and output-seed ``seed``."""
     for pred in (binomial, sigmoid):
         pred._output_seed = seed
     with contextlib.ExitStack() as stack:
