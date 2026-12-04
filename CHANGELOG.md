@@ -1,5 +1,12 @@
 # CHANGELOG
 
+## Unreleased
+
+### Bug fixes
+
+- `Stopping(monitor_params=<callable>)` raised a `KeyError` instead of monitoring the parameters the callable
+  selects.
+
 ## v2.0.0
 
 ### New feature: mixture components (experimental)
