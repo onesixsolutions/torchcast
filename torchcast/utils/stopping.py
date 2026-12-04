@@ -70,7 +70,7 @@ class Stopping:
         if self.monitor_params is True:
             monitor_params = list(module_parameters)
         elif callable(self.monitor_params):
-            monitor_params = [self.monitor_params(p) for p in module_parameters]
+            monitor_params = [nm for nm in module_parameters if self.monitor_params(nm)]
         else:  # a list:
             monitor_params = self.monitor_params
 
