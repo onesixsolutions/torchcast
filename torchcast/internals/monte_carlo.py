@@ -8,7 +8,7 @@ import torch
 
 class FixedWhiteNoise:
     """
-    Keeps a fixed set of standard-normal draws, so that a monte-carlo loss is a deterministic function of the
+    A fixed set of standard-normal draws, so that a monte-carlo loss is a deterministic function of the
     parameters. A model's ``mc_sampling`` is one of these, for its monte-carlo log-prob.
 
     Without a ``random_state``, the draws are seeded from ``torch.initial_seed()``. That's the seed last set by

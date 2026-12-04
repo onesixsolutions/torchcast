@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 
 class Transform(torch.nn.Module):
     """
-    Maps a measure between its original scale and the scale it's modeled on. You pass one to
+    A mapping between a measure's original scale and the scale it's modeled on. You pass one to
     ``TimeSeriesDataset.from_dataframe(transform=...)`` to transform the data before modeling, and to
     ``Predictions.to_dataframe(transform=...)`` to map the predictions back.
 
@@ -154,7 +154,7 @@ class _IdentityTransform(Transform):
 
 class LogTransform(Transform):
     """
-    Transforms a measure to the log scale for modeling, and back. The back-transformed mean is closed-form.
+    The log transform, for modeling a measure on the log scale. Its back-transformed mean is closed-form.
 
     :param offset: A value added before taking the log (e.g. so zeros can be logged), and removed after
      back-transforming.
@@ -191,7 +191,7 @@ class LogTransform(Transform):
 
 class BoxCoxTransform(Transform):
     """
-    Applies the Box-Cox transform for modeling, ``(y ** lmbda - 1) / lmbda``, and maps back. With ``lmbda == 0``
+    The Box-Cox transform, ``(y ** lmbda - 1) / lmbda``, for modeling a measure on that scale. With ``lmbda == 0``
     it's ``log(y)``.
 
     :param lmbda: The Box-Cox parameter. It must be non-negative, because for negative values the back-transformed
@@ -227,11 +227,11 @@ class BoxCoxTransform(Transform):
 
 class SmearingTransform(Transform):
     """
-    Makes the back-transformed mean robust to non-gaussian residuals, by using their empirical distribution instead
-    of assuming gaussian noise (Duan's "smearing" estimator). Use it when the residuals on the modeled scale have
-    heavier or lighter tails, or more skew, than a gaussian, since the back-transformed mean is sensitive to that.
-    Intervals are unaffected: they're still the model's gaussian quantiles, back-transformed. Usually you'd create one
-    with :func:`from_predictions`.
+    A transform whose back-transformed mean is robust to non-gaussian residuals, because it uses their empirical
+    distribution instead of assuming gaussian noise (Duan's "smearing" estimator). Use it when the residuals on the
+    modeled scale have heavier or lighter tails, or more skew, than a gaussian, since the back-transformed mean is
+    sensitive to that. Intervals are unaffected: they're still the model's gaussian quantiles, back-transformed.
+    Usually you'd create one with :func:`from_predictions`.
 
     The mean is ``sum_i w_i * inverse(mean + sqrt(var) * z_i)``, where ``z_i`` are standardized residuals, i.e.
     residuals divided by the predicted standard-deviation. Typically they come from the model's 1-step-ahead

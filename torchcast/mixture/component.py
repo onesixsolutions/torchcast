@@ -11,7 +11,7 @@ STANDARD_REGIME_ID = '__standard__'
 
 class StandardRegime(torch.nn.Module):
     """
-    Represents a measure's usual measurement model, the regime that each :class:`MixtureComponent` is an offset from.
+    A measure's usual measurement model, the regime that each :class:`MixtureComponent` is an offset from.
 
     It has the same interface as a component, so code can loop over a measure's regimes (e.g. in
     ``MixtureModel.core_combos``) without special-casing it. Its offset and extra variance are zero, and its logit is
@@ -48,8 +48,8 @@ class StandardRegime(torch.nn.Module):
 
 class MixtureComponent(torch.nn.Module):
     """
-    Adds an alternative regime to a measure, for observations that the usual model explains badly (e.g. occasional
-    low outliers).
+    An alternative regime for a measure, for observations that the usual model explains badly (e.g. occasional low
+    outliers).
 
     In this regime, an observation is the usual measured-mean plus a learned offset, and its measurement-noise
     variance has a learned amount added. Pass components to a model with its ``mixture`` argument.

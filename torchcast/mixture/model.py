@@ -16,7 +16,7 @@ _CLASS_MASS_FLOOR = 1e-12
 
 class MixtureModel(torch.nn.Module):
     """
-    Experimental. Adds mixture components to a state-space model, so that some observations can come from an
+    Experimental. The mixture components of a state-space model, which let some observations come from an
     alternative regime (e.g. outliers) instead of moving the state. Pass it as the ``mixture`` argument of
     :class:`.KalmanFilter` or :class:`.BinomialFilter`.
 

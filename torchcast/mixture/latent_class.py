@@ -3,8 +3,8 @@ from typing import Mapping, Optional
 
 class LatentClass:
     """
-    Lets some groups have their own base-rates for the mixture components, e.g. customers who have outliers much
-    more often than others. Pass these to :class:`MixtureModel` as ``classes``.
+    A latent class of groups with its own base-rates for the mixture components, e.g. customers who have outliers
+    much more often than others. Pass these to :class:`MixtureModel` as ``classes``.
 
     We don't know which class a group is in. The model learns each class's base-rates, and its posterior over each
     group's class accumulates evidence over all of the group's timesteps.

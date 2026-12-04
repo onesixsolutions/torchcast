@@ -7,7 +7,7 @@ from .utils import StateElement, standardize_decay
 
 class LocalLevel(Process):
     """
-    Models a level that wanders over time, as a random walk. This is the simplest way to let a series' mean change.
+    A level that wanders over time, as a random walk. This is the simplest way to let a series' mean change.
 
     :param id: A unique identifier for this process.
     :param measure: The name of the measure this process belongs to. Can be omitted if the model has one measure.
@@ -39,7 +39,7 @@ class LocalLevel(Process):
 
 class LocalTrend(Process):
     """
-    Models a level with a velocity (slope) that also wanders over time, so forecasts can continue a trend.
+    A level with a velocity (slope) that also wanders over time, so forecasts can continue a trend.
 
     :param id: A unique identifier for this process.
     :param measure: The name of the measure this process belongs to. Can be omitted if the model has one measure.

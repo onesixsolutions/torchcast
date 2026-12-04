@@ -5,8 +5,9 @@ import torch
 
 class StateTuple:
     """
-    Holds everything needed to continue a forecast from a single timestep, e.g. the output of
-    ``Predictions.get_state_at_times()``, passed as ``initial_state`` to :func:`StateSpaceModel.forward`.
+    The state of a model at a single timestep, with everything needed to continue a forecast from it. For example,
+    ``Predictions.get_state_at_times()`` returns one, which you can pass as ``initial_state`` to
+    :func:`StateSpaceModel.forward`.
 
     It always has a ``(num_groups, state_dim)`` mean and a ``(num_groups, state_dim, state_dim)`` covariance. If the
     model has mixture components, it also holds the ``(num_groups, num_combos)`` combo-probabilities

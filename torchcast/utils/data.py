@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 
 class TimeSeriesDataset(TensorDataset):
     """
-    Holds a batch of time-series as ``(num_groups, num_timesteps, num_measures)`` tensors, together with what each
+    A batch of time-series as ``(num_groups, num_timesteps, num_measures)`` tensors, together with what each
     dimension means. Usually you'd create one with :func:`TimeSeriesDataset.from_dataframe`.
 
     Along with the tensors, it keeps the name of each group (the first dimension), each group's start time and the
@@ -588,7 +588,8 @@ class TimeSeriesDataset(TensorDataset):
 
 class TimeSeriesDataLoader(DataLoader):
     """
-    Loads batches of groups as :class:`.TimeSeriesDataset` objects, for data too large to fit in one. Usually you'd
+    A data-loader that yields batches of groups as :class:`.TimeSeriesDataset` objects, for data too large to fit in
+    one. Usually you'd
     create one with :func:`TimeSeriesDataLoader.from_dataframe`.
     """
 
@@ -709,7 +710,7 @@ class TimeSeriesDataLoader(DataLoader):
 
 class _DataFrameGroupByDataset(Dataset):
     """
-    Serves each group's rows of a dataframe, for ``TimeSeriesDataLoader`` to collate into a batch.
+    A dataset of each group's rows of a dataframe, for ``TimeSeriesDataLoader`` to collate into batches.
     """
 
     def __init__(self,

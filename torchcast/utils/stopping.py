@@ -6,7 +6,7 @@ import torch
 
 class Stopping:
     """
-    Decides when a state-space model's ``fit()`` has converged. Pass one (or a dict of its arguments) as
+    The convergence rules for a state-space model's ``fit()``. Pass one (or a dict of its arguments) as
     ``fit(stopping=...)``.
 
     Training stops once the monitored values (the loss, the parameters, or both) have changed by less than

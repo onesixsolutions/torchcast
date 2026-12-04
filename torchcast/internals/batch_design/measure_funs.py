@@ -39,7 +39,8 @@ class MeasureFun:
 
 class Sigmoid(MeasureFun):
     """
-    Maps a measure's measured-mean through a sigmoid, e.g. for the binary measures of :class:`.BinomialFilter`.
+    The sigmoid measure-function, which maps a measure's measured-mean into (0, 1), e.g. for the binary measures of
+    :class:`.BinomialFilter`.
 
     Before v1.1.3, the EKF linearization of the sigmoid was wrongly evaluated at the post-sigmoid value, i.e.
     ``sigmoid'(sigmoid(z))`` rather than ``sigmoid'(z)``. To compare results against that behavior, set

@@ -12,7 +12,7 @@ from torchcast.process.utils import ProcessKwarg, StateElement, standardize_deca
 
 class LinearModel(Process):
     """
-    Adds the effects of external predictors, as a regression whose coefficients are part of the state.
+    A regression on external predictors, whose coefficients are part of the state.
 
     :param id: A unique identifier for the process.
     :param predictors: The names of the predictors. You pass their values to the model's ``forward()`` as a

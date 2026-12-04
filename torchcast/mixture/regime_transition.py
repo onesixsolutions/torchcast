@@ -3,8 +3,8 @@ import torch
 
 class RegimeTransition(torch.nn.Module):
     """
-    Controls how the probability of each regime-combo evolves over time. Subclass it to write your own, and pass it
-    to :class:`MixtureModel` as ``transition``.
+    The base class for how the probability of each regime-combo evolves over time. Subclass it to write your own,
+    and pass it to :class:`MixtureModel` as ``transition``.
 
     Subclasses implement :func:`initial`, the combo-prior at the first timestep, and :func:`forward`, the combo-prior
     at the next timestep given the combo-posterior at the current one. Both receive ``base_probs``, the long-run
@@ -45,8 +45,8 @@ class RegimeTransition(torch.nn.Module):
 
 class StaticTransition(RegimeTransition):
     """
-    Makes the regimes independent across timesteps, so the regime-prior at every timestep is ``base_probs``,
-    whatever the previous posterior was. It has no parameters.
+    A transition with regimes that are independent across timesteps, so the regime-prior at every timestep is
+    ``base_probs``, whatever the previous posterior was. It has no parameters.
 
     With latent classes (``MixtureModel(classes=...)``), the regimes are independent across timesteps given the
     class. A group's class stays fixed, so its base-rates are a mixture over the classes, learned from all of its
@@ -61,8 +61,8 @@ class StaticTransition(RegimeTransition):
 
 class StickyTransition(RegimeTransition):
     """
-    Lets regimes persist over time: e.g. a group in an outlier regime is likely to stay in it at the next timestep.
-    This is the default transition.
+    A transition whose regimes persist over time, e.g. a group in an outlier regime is likely to stay in it at the next
+    timestep. This is the default transition.
 
     Each regime-combo ``i`` persists with a learned probability ``stay_i``. Otherwise, the next combo is drawn from a
     shared distribution ``b``. We don't learn ``b`` directly. Instead, it's set to ``b ∝ base_probs * (1 - stay)``,

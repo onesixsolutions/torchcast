@@ -87,8 +87,8 @@ class BaseTrainer:
 
 class SimpleTrainer(BaseTrainer):
     """
-    Trains an ordinary ``nn.Module`` (not a state-space model) on batches of ``(inputs, targets)``. It's meant for
-    quick development; in more complex settings, tools like PyTorch Lightning may serve you better.
+    A trainer for an ordinary ``nn.Module`` (not a state-space model), on batches of ``(inputs, targets)``. It's
+    meant for quick development; in more complex settings, tools like PyTorch Lightning may serve you better.
 
     Usage:
 
@@ -133,7 +133,7 @@ class SimpleTrainer(BaseTrainer):
 
 class StateSpaceTrainer(BaseTrainer):
     """
-    Trains a :class:`torchcast.state_space.StateSpaceModel` in batches, for data too large for
+    A trainer for a :class:`torchcast.state_space.StateSpaceModel` in batches, for data too large for
     ``StateSpaceModel.fit()``. It iterates over a :class:`torchcast.utils.TimeSeriesDataLoader`.
 
     Usage:
@@ -230,9 +230,9 @@ def _default_getX(batch: TimeSeriesDataset) -> torch.Tensor:
 
 class ModelMatEmbeddingsTrainer(BaseTrainer):
     """
-    Trains a module to embed many predictors into a few dimensions, so that a linear model of the embedding
-    predicts the target well. State-space models are linear in their predictors, so such an embedding can then be
-    their predictors.
+    A trainer for a module that embeds many predictors into a few dimensions, so that a linear model of the
+    embedding predicts the target well. State-space models are linear in their predictors, so such an embedding can
+    then be their predictors.
 
     During training, we fit a separate least-squares regression of the target on the embedding for each group, and
     the loss is that regression's prediction error.
@@ -353,8 +353,8 @@ class ModelMatEmbeddingsTrainer(BaseTrainer):
 
 class SeasonalEmbeddingsTrainer(ModelMatEmbeddingsTrainer):
     """
-    Trains a module to embed complex seasonal patterns (e.g. yearly, weekly and daily cycles) into a few dimensions,
-    for use as a state-space model's predictors.
+    A trainer for a module that embeds complex seasonal patterns (e.g. yearly, weekly and daily cycles) into a few
+    dimensions, for use as a state-space model's predictors.
 
     The module's input is fourier-series features of each timestep's datetime, with ``yearly``, ``weekly`` and
     ``daily`` sine/cosine pairs for those cycles (plus a batch's second tensor, if any). See
