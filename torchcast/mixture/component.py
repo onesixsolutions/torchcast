@@ -1,8 +1,9 @@
-from typing import Optional, Sequence
+from typing import Optional, Sequence, Union
 
 import torch
 
 from torchcast.internals.utils import validate_scalar
+from torchcast.mixture.adaptive_offset import AdaptiveOffset
 
 #: The ``id`` of a measure's standard regime (reserved: components can't use it). E.g. a key for a per-regime
 #: ``bias_adjust`` (see :class:`.Transform`).
@@ -20,6 +21,7 @@ class StandardRegime(torch.nn.Module):
     is_standard = True
     id = STANDARD_REGIME_ID
     predictors = ()
+    adaptive_offset = None
 
     def __init__(self, measure: str):
         super().__init__()
@@ -65,6 +67,9 @@ class MixtureComponent(torch.nn.Module):
      horizon too: the combo-prior for each timestep uses that timestep's predictors.
     :param model_mat_kwarg_name: The name of the ``forward()`` keyword-argument with the predictors (as for
      ``LinearModel``). Default 'X'.
+    :param adaptive_offset: Experimental. Lets each group carry its own offset, a positive multiple of ``offset``
+     learned from that group's history as the filter runs: an :class:`.AdaptiveOffset`, or True for its defaults.
+     Default False: one offset for every group.
     """
 
     is_standard = False
@@ -75,7 +80,8 @@ class MixtureComponent(torch.nn.Module):
                  prob_init: float,
                  id: str,
                  predictors: Optional[Sequence[str]] = None,
-                 model_mat_kwarg_name: str = 'X'):
+                 model_mat_kwarg_name: str = 'X',
+                 adaptive_offset: Union[bool, AdaptiveOffset] = False):
         super().__init__()
         if id == STANDARD_REGIME_ID:
             raise ValueError(f"'{STANDARD_REGIME_ID}' is reserved for the standard regime; pick another `id`.")
@@ -98,6 +104,10 @@ class MixtureComponent(torch.nn.Module):
         self.coefs = None
         if self.predictors:
             self.coefs = torch.nn.Parameter(torch.zeros(len(self.predictors)))
+
+        if adaptive_offset is True:
+            adaptive_offset = AdaptiveOffset()
+        self.adaptive_offset: Optional[AdaptiveOffset] = adaptive_offset or None
 
     @property
     def qualified_id(self) -> str:
