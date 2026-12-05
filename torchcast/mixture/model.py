@@ -101,10 +101,6 @@ class MixtureModel(torch.nn.Module):
             )
         self.transition = transition
 
-        # (``getattr``: components pickled before adaptive offsets existed don't have the attribute)
-        self.adaptive_components = [c for c in self.components if getattr(c, 'adaptive_offset', None) is not None]
-        self._adaptive_idx = {c.qualified_id: i for i, c in enumerate(self.adaptive_components)}
-
     def get_next_prior(self, posterior: torch.Tensor, base_probs: torch.Tensor) -> torch.Tensor:
         """
         The combo-prior at the next timestep: ``self.transition`` applied to the combo-posterior. With latent
@@ -263,6 +259,18 @@ class MixtureModel(torch.nn.Module):
         return torch.stack(torch.broadcast_tensors(*shift), -1), torch.stack(extra_var)
 
     # adaptive offsets -------------------------------:
+    # (properties rather than attributes set in ``__init__``, so that models pickled before adaptive offsets existed
+    # still work; likewise the ``getattr``, for their components)
+    @property
+    def adaptive_components(self) -> list[MixtureComponent]:
+        """The components with an ``adaptive_offset``, in the order of ``components``."""
+        return [c for c in self.components if getattr(c, 'adaptive_offset', None) is not None]
+
+    @property
+    def _adaptive_idx(self) -> dict[str, int]:
+        """Each adaptive component's index in ``adaptive_components`` (e.g. in a tensor of multipliers)."""
+        return {c.qualified_id: i for i, c in enumerate(self.adaptive_components)}
+
     @property
     def has_adaptive_offsets(self) -> bool:
         return bool(self.adaptive_components)

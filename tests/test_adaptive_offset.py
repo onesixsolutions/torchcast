@@ -246,3 +246,15 @@ def test_binomial_filter():
     y = y[..., [0, 1]]
     pred = bf(y)
     assert torch.isfinite(pred.log_prob(y)).all()
+
+
+@torch.no_grad()
+def test_models_pickled_before_adaptive_offsets():
+    # a model pickled by an older torchcast: its components have no `adaptive_offset` attribute
+    kf = _make_kf(adaptive_offset=False)
+    for c in kf.mixture.components:
+        del c.adaptive_offset
+    y = _make_two_mode_y(num_times=10)
+    pred = kf(y, include_updates_in_output=True)
+    assert pred.offset_states is None
+    assert torch.isfinite(pred.log_prob(y)).all()
