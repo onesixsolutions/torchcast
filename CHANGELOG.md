@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### New feature: per-group adaptive offsets for mixture components (experimental)
+
+- `MixtureComponent(..., adaptive_offset=True)` (or an `AdaptiveOffset(...)` for its options) lets each group carry
+  its own offset for the component, instead of one offset shared by all groups. A group's offset is the component's
+  `offset` times a positive multiplier, learned from the group's own history as the filter runs: a running average of
+  its residuals from the standard regime (as multiples of the global offset), weighted by the posterior probability
+  that each observation came from the component. The average starts at the global offset, with a prior worth
+  `prior_obs` observations (learned by default), so groups with little history are shrunk towards it. The multiplier
+  is always positive, so a group's offset never flips sign. The update is elementwise per group: no extra Kalman
+  updates.
+- The per-group state is carried in `StateTuple.offset_state` (so `get_state_at_times()` continues it), and outputs
+  (`get_mixture()`, `to_dataframe()`, `sample()`, `log_prob()`) use each row's own offset.
+
 ### Bug fixes
 
 - `Stopping(monitor_params=<callable>)` raised a `KeyError` instead of monitoring the parameters the callable

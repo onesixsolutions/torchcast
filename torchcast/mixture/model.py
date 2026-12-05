@@ -101,6 +101,10 @@ class MixtureModel(torch.nn.Module):
             )
         self.transition = transition
 
+        # (``getattr``: components pickled before adaptive offsets existed don't have the attribute)
+        self.adaptive_components = [c for c in self.components if getattr(c, 'adaptive_offset', None) is not None]
+        self._adaptive_idx = {c.qualified_id: i for i, c in enumerate(self.adaptive_components)}
+
     def get_next_prior(self, posterior: torch.Tensor, base_probs: torch.Tensor) -> torch.Tensor:
         """
         The combo-prior at the next timestep: ``self.transition`` applied to the combo-posterior. With latent
@@ -236,13 +240,17 @@ class MixtureModel(torch.nn.Module):
     def get_combo_offsets(self,
                           components: tuple[str, ...],
                           measures: Sequence[str],
-                          like: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                          like: torch.Tensor,
+                          multipliers: Optional[torch.Tensor] = None) -> tuple[torch.Tensor, torch.Tensor]:
         """
         :param components: The ``qualified_id`` of each component that's in effect.
         :param measures: The (observed) measures.
         :param like: A tensor whose dtype/device to use.
-        :return: Two ``(num_measures,)`` tensors: the offset to the measured-mean, and the variance to add to the
-         measurement-noise, for each measure.
+        :param multipliers: For components with an ``adaptive_offset``: a ``(..., len(adaptive_components))`` tensor
+         of per-group multipliers on their offsets (see :func:`get_offset_multipliers`). Without it, every group gets
+         the global offset.
+        :return: Two tensors: the offset to the measured-mean, ``(num_measures,)`` or, if any component in effect is
+         adaptive, ``(..., num_measures)``; and the ``(num_measures,)`` variance to add to the measurement-noise.
         """
         zero = torch.zeros((), dtype=like.dtype, device=like.device)
         shift, extra_var = [zero] * len(measures), [zero] * len(measures)
@@ -250,7 +258,77 @@ class MixtureModel(torch.nn.Module):
             component = self._components_by_id[qualified_id]
             midx = measures.index(component.measure)
             shift[midx], extra_var[midx] = component.offset, component.extra_var
-        return torch.stack(shift), torch.stack(extra_var)
+            if multipliers is not None and qualified_id in self._adaptive_idx:
+                shift[midx] = component.offset * multipliers[..., self._adaptive_idx[qualified_id]]
+        return torch.stack(torch.broadcast_tensors(*shift), -1), torch.stack(extra_var)
+
+    # adaptive offsets -------------------------------:
+    @property
+    def has_adaptive_offsets(self) -> bool:
+        return bool(self.adaptive_components)
+
+    def get_initial_offset_state(self, num_groups: int, like: torch.Tensor) -> Optional[dict[str, torch.Tensor]]:
+        """
+        The per-group state of each component with an ``adaptive_offset``, before any history (every group at the
+        global offset).
+
+        :return: A dict mapping each adaptive component's ``qualified_id`` to its ``(num_groups, 2)`` state; or None if
+         no component is adaptive.
+        """
+        if not self.has_adaptive_offsets:
+            return None
+        return {
+            c.qualified_id: c.adaptive_offset.get_initial_state(num_groups, like=like) for c in self.adaptive_components
+        }
+
+    def get_offset_multipliers(self, offset_state: Optional[dict[str, torch.Tensor]]) -> Optional[torch.Tensor]:
+        """
+        :param offset_state: A state from :func:`get_initial_offset_state` or :func:`update_offset_state`; its
+         tensors can have any leading dims, e.g. ``(num_groups, num_timesteps, 2)``.
+        :return: A ``(..., len(adaptive_components))`` tensor of multipliers on the adaptive components' offsets (for
+         :func:`get_combo_offsets`); or None if ``offset_state`` is None.
+        """
+        if offset_state is None:
+            return None
+        return torch.stack(
+            [c.adaptive_offset.get_multiplier(offset_state[c.qualified_id]) for c in self.adaptive_components], -1
+        )
+
+    def update_offset_state(self,
+                            offset_state: dict[str, torch.Tensor],
+                            input: torch.Tensor,
+                            measured_mean: torch.Tensor,
+                            combo_post: torch.Tensor,
+                            measures: Sequence[str]) -> dict[str, torch.Tensor]:
+        """
+        One step of each adaptive component's per-group running average, after the update-step. Each group's reading
+        is its residual from the standard regime's (predicted) measured-mean, as a multiple of the component's global
+        offset; it counts in proportion to the posterior probability that the observation came from this component.
+
+        :param offset_state: The state before this step.
+        :param input: The ``(num_groups, num_measures)`` observations (nan where unobserved).
+        :param measured_mean: The ``(num_groups, num_measures)`` measured-mean of the predicted state (the standard
+         regime's).
+        :param combo_post: The ``(num_groups, num_combos)`` posterior combo-probabilities from the update-step.
+        :param measures: The model's measures (the columns of ``input``).
+        :return: The new state.
+        """
+        out = {}
+        for component in self.adaptive_components:
+            midx = measures.index(component.measure)
+            k = self.mixture_measures.index(component.measure)
+            in_regime = torch.as_tensor(
+                [float(combo[k] is component) for combo in self.core_combos],
+                dtype=combo_post.dtype,
+                device=combo_post.device
+            )
+            observed = ~torch.isnan(input[:, midx])
+            weight = (combo_post @ self.repeat_per_class(in_regime)) * observed
+            reading = (input[:, midx].nan_to_num() - measured_mean[:, midx]) / component.offset
+            out[component.qualified_id] = component.adaptive_offset.update(
+                offset_state[component.qualified_id], reading=reading, weight=weight
+            )
+        return out
 
     def get_standard_probs(self, combo_probs: torch.Tensor, measures: Sequence[str]) -> torch.Tensor:
         """
