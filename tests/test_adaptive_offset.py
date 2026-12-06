@@ -93,8 +93,8 @@ def test_offset_adapts_to_group_gap():
 
 @torch.no_grad()
 def test_sign_never_flips():
-    # unit: readings on the far side of the standard regime can't make the multiplier negative
-    ao = AdaptiveOffset(prior_obs=1., learn_prior_obs=False)
+    # unit: readings on the far side of the standard regime can't make the multiplier negative, even without a floor
+    ao = AdaptiveOffset(prior_obs=1., learn_prior_obs=False, min_multiplier=0.)
     state = ao.get_initial_state(3, like=torch.zeros(()))
     for _ in range(20):
         state = ao.update(state, reading=torch.tensor([-5., -.5, 0.]), weight=torch.ones(3))
@@ -102,7 +102,7 @@ def test_sign_never_flips():
     assert (multi > 0).all()
     assert multi[0] < .05  # (pushed towards the link's floor, not past it)
 
-    ao_multi = AdaptiveOffset(prior_obs=1., learn_prior_obs=False, average='multiplier')
+    ao_multi = AdaptiveOffset(prior_obs=1., learn_prior_obs=False, average='multiplier', min_multiplier=0.)
     state = ao_multi.get_initial_state(1, like=torch.zeros(()))
     for _ in range(20):
         state = ao_multi.update(state, reading=torch.tensor([-5.]), weight=torch.ones(1))
@@ -113,6 +113,42 @@ def test_sign_never_flips():
     y = _make_two_mode_y(gaps=(3., 6.))
     pred = kf(y, include_updates_in_output=True)
     assert (_get_multipliers(pred) > 0).all()
+
+
+@torch.no_grad()
+@pytest.mark.parametrize('average', ['residual', 'multiplier'])
+def test_min_multiplier(average: str):
+    # A long run of readings right on the standard level, each counted as if it were half-likely to be in this regime
+    # (as when the regimes have merged), can't push the multiplier below the floor:
+    for floor in (.5, .2):
+        ao = AdaptiveOffset(prior_obs=1., learn_prior_obs=False, min_multiplier=floor, average=average)
+        state = ao.get_initial_state(2, like=torch.zeros(()))
+        multis = []
+        for _ in range(500):
+            state = ao.update(state, reading=torch.tensor([0., -1.]), weight=torch.full((2,), .5))
+            multis.append(ao.get_multiplier(state))
+        multis = torch.stack(multis)
+        assert (multis >= floor).all()
+        assert torch.allclose(multis[-1], torch.full((2,), floor), atol=.02)  # (it does get there)
+    # ... while a group with no history still uses the global offset, and one above the floor is barely affected:
+    ao = AdaptiveOffset(prior_obs=1., learn_prior_obs=False)
+    assert torch.allclose(ao.get_multiplier(ao.get_initial_state(1, like=torch.zeros(()))), torch.ones(1), atol=1e-4)
+    assert torch.allclose(ao._link(torch.tensor([.8, 2.])), torch.tensor([.8, 2.]), atol=1e-3)
+    with pytest.raises(ValueError):
+        AdaptiveOffset(min_multiplier=1.)
+
+    # end-to-end: a group sitting right on its level for a long run, with a component whose offset is small next to
+    # its extra noise. Without a floor its multiplier collapses; with the default floor, it stops there:
+    y = _make_two_mode_y(gaps=(-8., -8.), num_times=200)
+    y[1, :, 0] = y[1, 1, 0]  # (index 1: not one of the low observations)
+    min_multis = {}
+    for floor in (0., .5):
+        ao = AdaptiveOffset(prior_obs=1., learn_prior_obs=False, average=average, min_multiplier=floor)
+        kf = _make_kf(adaptive_offset=ao, offset_init=-1.)
+        kf.mixture.components[0]._log_extra_std.fill_(0.)
+        min_multis[floor] = _get_multipliers(kf(y, include_updates_in_output=True))[1].min()
+    assert min_multis[0.] < .2
+    assert min_multis[.5] >= .5
 
 
 @torch.no_grad()

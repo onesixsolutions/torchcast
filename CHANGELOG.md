@@ -10,8 +10,10 @@
   its residuals from the standard regime (as multiples of the global offset), weighted by the posterior probability
   that each observation came from the component. The average starts at the global offset, with a prior worth
   `prior_obs` observations (learned by default), so groups with little history are shrunk towards it. The multiplier
-  is always positive, so a group's offset never flips sign. The update is elementwise per group: no extra Kalman
-  updates.
+  has a smooth floor, `min_multiplier` (default 0.5 of the global offset), so a group's offset never flips sign. The
+  floor also stops a feedback loop: a long run of observations right on the standard level could otherwise shrink
+  a group's multiplier to about zero, after which its regimes merge and the component absorbs genuine level shifts
+  as outliers. The update is elementwise per group: no extra Kalman updates.
 - The per-group state is carried in `StateTuple.offset_state` (so `get_state_at_times()` continues it), and outputs
   (`get_mixture()`, `to_dataframe()`, `sample()`, `log_prob()`) use each row's own offset.
 
