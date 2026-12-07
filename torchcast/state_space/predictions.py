@@ -35,8 +35,15 @@ if TYPE_CHECKING:
 # ``Predictions._output_generator``). The largest seed used for the draws of the state (one more is used for the draws
 # given the state):
 _MAX_OUTPUT_SEED = 2 ** 31 - 3
-# the default number of samples for sample-based outputs:
+# the default number of samples for sample-based outputs. Quasi-monte-carlo rounds it up to 1024, a power of 2.
 _DEFAULT_NUM_SAMPLES = 1000
+# sample-based outputs draw their noise by randomized quasi-monte-carlo (see ``Predictions._output_uniforms``). This
+# flag isn't part of the API. It's for debugging: setting it to False restores the plain monte-carlo draws used before
+# quasi-monte-carlo was added, e.g. to reproduce a saved model's old outputs.
+_QMC_OUTPUTS = True
+# sobol uniforms are clamped this far from 0 and 1 before the inverse normal cdf, which is infinite at both. torch's
+# sobol points lie on a grid of 2 ** -30, and a scrambled point can be exactly 0.
+_SOBOL_EPS = 2. ** -32
 # sample-based outputs are computed in chunks of groups, so that their samples have at most about this many elements
 # (~64MB per tensor in float32). since their noise is shared across rows, the results don't depend on the chunking.
 _MAX_OUTPUT_SAMPLE_ELEMENTS = 2 ** 24
@@ -50,6 +57,29 @@ class Predictions:
     The states (``state_means``, ``state_covs``) are those that each timestep's observations are predicted from: for
     filtering/forecasting, the predicted (prior) states, before that timestep's update; for :func:`.simulate`, the
     simulated states. (``update_means`` and ``update_covs``, if included, are the states after each update.)
+
+    **Sample-based outputs.** Some outputs have no closed form, so they're averaged over draws of the state. These are
+    the monte-carlo means and the intervals of measures with a nonlinear measured-mean, ``to_dataframe(derived=...)``,
+    and the states dataframe of nonlinear models. Given each draw of the state, they also draw the regime and the
+    observation noise where they need them. Each row's estimate is a summary of that row alone, so the same draws are
+    used for every group and timestep. This means each row's estimate is valid, but the rows' errors are correlated.
+    For example, summing the means over groups doesn't average their errors out.
+
+    These draws use randomized quasi-monte-carlo (a scrambled Sobol sequence) rather than plain random numbers. Sobol
+    points fill the space more evenly than random points, so the error shrinks faster as ``num_samples`` grows. For a
+    smooth function of the draws, like the mean of a sigmoid or of an exponential, the error can be 100x smaller than
+    plain monte-carlo's at the same number of samples. The gain is smaller for the intervals, since a quantile is less
+    smooth, and for outputs that draw a regime, since a regime's effect jumps. ``benchmarks/output_sampling.py`` has the
+    measurements. The scrambling comes from these predictions' seed (see ``to_dataframe(generator=...)``), so the
+    outputs are reproducible.
+
+    Sobol points are only evenly spread in sets whose size is a power of 2, so ``num_samples`` is rounded up to one.
+    The default of 1000 becomes 1024. Binomial draws, for ``derived`` quantities of binary measures, are still plain
+    monte-carlo.
+
+    :func:`sample` is still plain monte-carlo too. Its draws can be independent across rows, which you want when
+    aggregating samples. Its samples also span many measures and, with :func:`StateSpaceModel.simulate`, many
+    timesteps, which is too many dimensions for quasi-monte-carlo to help.
     """
     _means = None
     _covs = None
@@ -531,11 +561,13 @@ class Predictions:
         :param num_samples: The number of monte-carlo samples, for the outputs that need them: the means (with
          ``use_map=False`` or a ``transform``) and intervals of measures with a nonlinear measured-mean, ``derived``,
          and ``type='states'``/``'observed_states'`` for nonlinear models. (Separate from the model's
-         ``mc_sampling``, which is only for the log-prob, in training.)
+         ``mc_sampling``, which is only for the log-prob, in training.) It's rounded up to a power of 2, since the
+         samples are quasi-monte-carlo (see the class docstring).
         :param generator: An optional :class:`torch.Generator` for those samples. By default, their seed comes from
          ``torch.initial_seed()`` -- the seed last set by ``torch.manual_seed()``, which makes them reproducible, or
          else a random one fixed for the process -- so repeated calls agree. With a ``generator``, this call draws its
-         seed from the ``generator`` instead (leaving the predictions' own seed as it was).
+         seed from the ``generator`` instead (leaving the predictions' own seed as it was). The seed sets how the
+         samples' Sobol sequence is scrambled.
         """
         if generator is not None:
             with self._output_seed_from(generator):
@@ -819,7 +851,7 @@ class Predictions:
         mmean_samples = None
         needs_mc_intervals = (alpha is not None) and self.measurement_model.is_nonlinear
         if needs_mc_intervals or self._needs_mc_means(use_map, transforms):
-            mmean_samples = self._get_output_samples(num_samples, generator=self._output_generator(state=True))
+            mmean_samples = self._get_output_samples(num_samples, white_noise=self._output_state_noise(num_samples))
 
         means = self._get_means(use_map=use_map, transforms=transforms, mmean_samples=mmean_samples)
         by_measure = {m: (means[..., j],) for j, m in enumerate(measures)}
@@ -848,6 +880,8 @@ class Predictions:
         :param num_samples: The number of samples ``fun`` draws (0 if none, in which case there's no chunking).
         """
         dim = self.measurement_model_flat.extended_measure_mat.shape[1]
+        if num_samples:
+            num_samples = self._num_output_draws(num_samples)
         group_size = max(1, _MAX_OUTPUT_SAMPLE_ELEMENTS // max(1, num_samples * self.num_timesteps * dim))
         if not num_samples or group_size >= self.num_groups:
             return fun(self)
@@ -918,10 +952,16 @@ class Predictions:
         # for nonlinear measures: observation-noise and uniforms (for the regimes), shared across rows:
         if nonlinear_measures:
             mmean_samples = self._resolve_mmean_samples(mmean_samples)
-            generator = self._output_generator(state=False)
             to = {'dtype': self.state_means.dtype, 'device': self.state_means.device}
-            noise = torch.randn((mmean_samples.shape[0], len(all_measures)), generator=generator, **to)
-            uniforms = torch.rand((mmean_samples.shape[0], len(all_measures)), generator=generator, **to)
+            draws = self._output_draws_given_state(mmean_samples.shape[0])
+            if draws is None:
+                generator = self._output_generator(state=False)
+                noise = torch.randn((mmean_samples.shape[0], len(all_measures)), generator=generator, **to)
+                uniforms = torch.rand((mmean_samples.shape[0], len(all_measures)), generator=generator, **to)
+            else:
+                # (each measure's interval only needs its own marginal, so they can share the regime's uniform)
+                noise = draws['noise']
+                uniforms = draws['regime'].unsqueeze(-1).expand(-1, len(all_measures))
 
             for measure in nonlinear_measures:
                 midx = all_measures.index(measure)
@@ -973,6 +1013,7 @@ class Predictions:
             generator=self._output_generator(state=False),
             shared_noise=True,
             observation_measures=measures,
+            draws=self._output_draws_given_state(num_samples),
         )
         observations = observations.view(num_samples, self.num_groups, self.num_timesteps, len(measures))
         values = {m: observations[..., j] for j, m in enumerate(measures)}
@@ -1080,12 +1121,19 @@ class Predictions:
         if self.measurement_model.is_nonlinear:
             # sample from the state distribution:
             chol = torch.linalg.cholesky(self.state_covs_flat)
-            white_noise = torch.randn(
-                (num_samples, *self.state_means_flat.shape),
-                generator=self._output_generator(state=True),
-                dtype=chol.dtype,
-                device=chol.device,
-            )
+            num_samples = self._num_output_draws(num_samples)
+            if _QMC_OUTPUTS:
+                # (shared across rows, like the other sample-based outputs; the dimension is the state's)
+                white_noise = _uniform_to_normal(
+                    _scrambled_sobol(num_samples, self.state_means_flat.shape[-1], seed=self._get_output_seed())
+                ).to(dtype=chol.dtype, device=chol.device)
+            else:
+                white_noise = torch.randn(
+                    (num_samples, *self.state_means_flat.shape),
+                    generator=self._output_generator(state=True),
+                    dtype=chol.dtype,
+                    device=chol.device,
+                )
             state_mean_samples = self.state_means_flat + _matmul_per_row(chol, white_noise)
 
             # pass each sample to the `get_components` function, organize by process:
@@ -1324,7 +1372,8 @@ class Predictions:
                             means: torch.Tensor,
                             generator: Optional[torch.Generator],
                             shared_noise: bool,
-                            observation_measures: Optional[Sequence[str]]
+                            observation_measures: Optional[Sequence[str]],
+                            draws: Optional[dict[str, torch.Tensor]] = None
                             ) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]]:
         """
         The rest of a sample, given samples of the measured-mean (one per sample of the state): the regime (for
@@ -1333,6 +1382,8 @@ class Predictions:
         :param means: A ``(num_samples, num_rows, num_measures)`` tensor of measured-means.
         :param observation_measures: The measures whose observations to sample (the others' observations are their
          means); or None to skip the observations.
+        :param draws: Shared noise from ``_output_draws_given_state``, to use instead of drawing from ``generator``.
+         Binomial draws still use ``generator``. Requires ``shared_noise``.
         :return: The means (with the regimes' offsets), the per-sample variances added to the diagonal of
          ``measure_covs`` (or None), the observations (or None), and the drawn regime-combos (or None).
         """
@@ -1345,7 +1396,7 @@ class Predictions:
         combo_idx = None
         if self.mixture is not None:
             means, extra_vars, combo_idx = self._sample_combos(
-                means, extra_vars, generator=generator, shared_noise=shared_noise
+                means, extra_vars, generator=generator, shared_noise=shared_noise, draws=draws
             )
 
         observations = None
@@ -1356,6 +1407,7 @@ class Predictions:
                 generator=generator,
                 measures=observation_measures,
                 shared_noise=shared_noise,
+                draws=draws,
             )
         return means, extra_vars, observations, combo_idx
 
@@ -1373,11 +1425,14 @@ class Predictions:
         """
         return None
 
-    def _sample_combos(self,
-                       means: torch.Tensor,
-                       extra_vars: Optional[torch.Tensor],
-                       generator: Optional[torch.Generator],
-                       shared_noise: bool = False) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def _sample_combos(
+            self,
+            means: torch.Tensor,
+            extra_vars: Optional[torch.Tensor],
+            generator: Optional[torch.Generator],
+            shared_noise: bool = False,
+            draws: Optional[dict[str, torch.Tensor]] = None
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         For each sample, draw a regime-combo; for measures in a non-standard regime, add the component's offset to
         their mean and its variance to their (conditional) variance -- i.e. to ``extra_vars``, the per-sample diagonal
@@ -1386,13 +1441,20 @@ class Predictions:
 
         :param shared_noise: If True, the draws use the same uniforms for every row (inverting each row's cdf of the
          combo-probabilities); otherwise they're independent.
+        :param draws: Shared noise from ``_output_draws_given_state``. If given, its ``'regime'`` uniforms are used
+         instead of drawing from ``generator``. Requires ``shared_noise``.
         """
         num_samples = means.shape[0]
         # (num_combos, num_measures):
         shift, extra_var = self._get_mixture_offsets(self.measurement_model.measures, like=means)
         combo_probs = self.combo_probs.reshape(-1, self.mixture.num_combos)
+        if draws is not None and not shared_noise:
+            raise ValueError("`draws` requires `shared_noise=True`.")
         if shared_noise:
-            uniforms = torch.rand(num_samples, generator=generator, dtype=means.dtype, device=means.device)
+            if draws is None:
+                uniforms = torch.rand(num_samples, generator=generator, dtype=means.dtype, device=means.device)
+            else:
+                uniforms = draws['regime']
             cdf = combo_probs.cumsum(-1)[:, :-1].contiguous()  # (num_rows, num_combos - 1)
             # (the number of cdf-values below each uniform)
             combo_idx = torch.searchsorted(cdf, uniforms.expand(cdf.shape[0], -1).contiguous()).T  # (samples, rows)
@@ -1406,7 +1468,8 @@ class Predictions:
                              extra_vars: Optional[torch.Tensor],
                              generator: Optional[torch.Generator],
                              measures: Optional[Sequence[str]] = None,
-                             shared_noise: bool = False) -> torch.Tensor:
+                             shared_noise: bool = False,
+                             draws: Optional[dict[str, torch.Tensor]] = None) -> torch.Tensor:
         """
         Samples gaussian observation-noise around ``means``, for the requested measures. All other measures returned
         as-is. The noise's covariance is ``measure_covs`` plus ``diag(extra_vars)`` (per-sample), drawn as the sum of
@@ -1414,7 +1477,11 @@ class Predictions:
         per-sample covariance nor a per-sample cholesky.
 
         :param shared_noise: If True, the same standard-normal noise for every row; otherwise independent.
+        :param draws: Shared noise from ``_output_draws_given_state``. If given, the ``'noise'`` and ``'noise2'``
+         columns for these measures are used instead of drawing from ``generator``. Requires ``shared_noise``.
         """
+        if draws is not None and not shared_noise:
+            raise ValueError("`draws` requires `shared_noise=True`.")
         all_measures = list(self.measurement_model.measures)
         if measures is None:
             measures = all_measures
@@ -1432,10 +1499,10 @@ class Predictions:
         z_shape = (means.shape[0], len(idx)) if shared_noise else (*means.shape[:-1], len(idx))
         to = {'dtype': means.dtype, 'device': means.device}
         chol = torch.linalg.cholesky(self.measure_covs_flat[:, idx][:, :, idx])  # (num_rows, len(idx), len(idx))
-        z = torch.randn(z_shape, generator=generator, **to)
+        z = torch.randn(z_shape, generator=generator, **to) if draws is None else draws['noise'][:, idx]
         noise = _matmul_per_row(chol, z)
         if extra_vars is not None:
-            z = torch.randn(z_shape, generator=generator, **to)
+            z = torch.randn(z_shape, generator=generator, **to) if draws is None else draws['noise2'][:, idx]
             noise = noise + extra_vars[..., idx].sqrt() * (z.unsqueeze(1) if shared_noise else z)
         if len(idx) == len(all_measures):
             return means + noise
@@ -1895,6 +1962,79 @@ class Predictions:
         finally:
             self._output_seed = previous
 
+    def _num_output_draws(self, num_samples: int) -> int:
+        """
+        Gives the number of draws to make when asked for ``num_samples``. Quasi-monte-carlo rounds it up to a power of
+        2, since Sobol points are only evenly spread in sets of that size.
+        """
+        num_samples = int(num_samples)
+        if num_samples < 1:
+            raise ValueError(f"`num_samples` must be positive, got {num_samples}.")
+        return _next_power_of_2(num_samples) if _QMC_OUTPUTS else num_samples
+
+    def _output_uniforms(self, num_samples: int) -> torch.Tensor:
+        """
+        Draws every uniform that the sample-based outputs need, as one scrambled Sobol sequence. Each row of the
+        result is one sample, and the same samples are used for every group and timestep. The sequence is scrambled
+        with these predictions' seed, and returned as float64 on the cpu.
+
+        The columns are the dimensions of one sample. The first ``extended_measure_mat.shape[1]`` are for the state
+        (see ``_get_measured_mean_samples``). They come first because a Sobol sequence's first dimensions are its most
+        evenly spread. The next column is the regime's uniform. The measures share it, because a regime-combo is drawn
+        jointly. The intervals draw each measure's regime separately, but they only need each measure's marginal to
+        be right, so sharing is fine there too. The last two columns per measure are for the observation noise (see
+        ``_sample_observations``), and the intervals only use the first.
+
+        The state and everything drawn given it come from this one sequence, so that they're evenly spread jointly.
+        Two sequences scrambled with different seeds wouldn't be.
+
+        :param num_samples: A power of 2 (see ``_num_output_draws``).
+        """
+        em_dim = self.measurement_model_flat.extended_measure_mat.shape[1]
+        dim = em_dim + 1 + 2 * len(self.measurement_model.measures)
+        return _scrambled_sobol(num_samples, dim, seed=self._get_output_seed())
+
+    def _output_state_noise(self, num_samples: int) -> torch.Tensor:
+        """
+        Draws the standard-normal noise that sample-based outputs turn into draws of the state. Pass it as
+        ``white_noise`` to ``_get_output_samples``. It's shared across rows, and has one column per extended dimension
+        of ``_get_measured_mean_samples``.
+
+        The noise comes from these predictions' seed, so repeated calls agree. It's quasi-monte-carlo, from the first
+        columns of ``_output_uniforms``, unless ``_QMC_OUTPUTS`` is off for debugging. The number of rows is
+        ``_num_output_draws(num_samples)``.
+        """
+        em_dim = self.measurement_model_flat.extended_measure_mat.shape[1]
+        to = {'dtype': self.state_means.dtype, 'device': self.state_means.device}
+        num_draws = self._num_output_draws(num_samples)
+        if _QMC_OUTPUTS:
+            return _uniform_to_normal(self._output_uniforms(num_draws)[:, :em_dim]).to(**to)
+        return torch.randn((num_draws, em_dim), generator=self._output_generator(state=True), **to)
+
+    def _output_draws_given_state(self, num_samples: int) -> Optional[dict[str, torch.Tensor]]:
+        """
+        Draws the noise that sample-based outputs need given each draw of the state: the regime and the observation
+        noise. These come from the same Sobol points as ``_output_state_noise``, in the columns after the state's, so
+        each draw here lines up with the matching draw of the state.
+
+        It returns a dict. ``'regime'`` holds ``(num_samples,)`` uniforms. ``'noise'`` and ``'noise2'`` each hold
+        ``(num_samples, num_measures)`` standard-normals. When ``_QMC_OUTPUTS`` is off for debugging, it returns None
+        instead, and callers draw monte-carlo noise from ``_output_generator(state=False)``.
+
+        :param num_samples: The number of draws of the state. With quasi-monte-carlo, it's a power of 2.
+        """
+        if not _QMC_OUTPUTS:
+            return None
+        em_dim = self.measurement_model_flat.extended_measure_mat.shape[1]
+        num_measures = len(self.measurement_model.measures)
+        to = {'dtype': self.state_means.dtype, 'device': self.state_means.device}
+        uniforms = self._output_uniforms(num_samples)[:, em_dim:]
+        return {
+            'regime': uniforms[:, 0].to(**to),
+            'noise': _uniform_to_normal(uniforms[:, 1:1 + num_measures]).to(**to),
+            'noise2': _uniform_to_normal(uniforms[:, 1 + num_measures:]).to(**to),
+        }
+
     def _output_generator(self, state: bool) -> torch.Generator:
         """
         A generator with these predictions' seed (see ``_get_output_seed``), so that sample-based outputs are the same
@@ -1946,36 +2086,41 @@ class Predictions:
             mmean_samples = mmean_samples.shape[0]
         return self._get_output_samples(
             int(mmean_samples),
-            generator=self._output_generator(state=True),
+            white_noise=self._output_state_noise(int(mmean_samples)),
             deviation_scales=deviation_scales,
         )
 
     def _get_output_samples(self,
                             num_samples: int,
-                            generator: Optional[torch.Generator],
+                            generator: Optional[torch.Generator] = None,
                             shared_noise: bool = True,
-                            deviation_scales: Optional[Sequence[float]] = None) -> torch.Tensor:
+                            deviation_scales: Optional[Sequence[float]] = None,
+                            white_noise: Optional[torch.Tensor] = None) -> torch.Tensor:
         """
         Samples of the measured-mean, from ``num_samples`` draws of the state: for everything that produces samples
         for users -- :func:`sample`, and sample-based outputs (monte-carlo means and intervals, ``derived``). (The
         log-prob calls ``_get_measured_mean_samples`` directly, with the model's fixed ``mc_white_noise``.)
 
-        :param generator: For the noise: e.g. ``_output_generator(state=True)`` (these predictions' seed, so that
-         repeated calls agree), or :func:`sample`'s (None: torch's global random state).
+        :param generator: The generator to draw the noise from, if ``white_noise`` isn't given. :func:`sample` passes
+         its own, which may be None to use torch's global random state.
         :param shared_noise: If True (the default), the same noise for every row; otherwise independent.
         :param deviation_scales: One per measure: scales its (sampled) deviations from its mean, before any
          nonlinearity -- so each measure's samples are from the state with that part of its variance scaled by the
          square, from the same draws.
+        :param white_noise: Standard-normal noise to use instead of drawing it from ``generator``. Sample-based
+         outputs pass ``_output_state_noise()``, so that repeated calls agree. When given, its number of samples
+         overrides ``num_samples``.
         :return: A ``(num_samples, num_rows, num_measures)`` tensor.
         """
-        em_dim = self.measurement_model_flat.extended_measure_mat.shape[1]
-        num_rows = self.state_means_flat.shape[0]
-        white_noise = torch.randn(
-            (num_samples, em_dim) if shared_noise else (num_samples, num_rows, em_dim),
-            generator=generator,
-            dtype=self.state_means.dtype,
-            device=self.state_means.device,
-        )
+        if white_noise is None:
+            em_dim = self.measurement_model_flat.extended_measure_mat.shape[1]
+            num_rows = self.state_means_flat.shape[0]
+            white_noise = torch.randn(
+                (num_samples, em_dim) if shared_noise else (num_samples, num_rows, em_dim),
+                generator=generator,
+                dtype=self.state_means.dtype,
+                device=self.state_means.device,
+            )
         return self._get_measured_mean_samples(
             measurement_model=self.measurement_model_flat,
             state_means=self.state_means_flat,
@@ -2190,6 +2335,31 @@ def _mc_mvnorm_log_prob(resid: torch.Tensor, cov: torch.Tensor) -> torch.Tensor:
     z = torch.linalg.solve_triangular(L, resid.permute(1, 2, 0), upper=False)  # (batch, d, num_samples)
     logdet = 2 * torch.log(torch.diagonal(L, dim1=-2, dim2=-1)).sum(-1)
     return -0.5 * (d * math.log(2 * math.pi) + logdet.unsqueeze(0) + (z ** 2).sum(1).T)
+
+
+def _next_power_of_2(n: int) -> int:
+    return 1 << (n - 1).bit_length()
+
+
+def _scrambled_sobol(num_samples: int, dim: int, seed: int) -> torch.Tensor:
+    """
+    Draws ``num_samples`` uniforms in ``dim`` dimensions that are spread more evenly than random ones. They're the
+    first points of a Sobol sequence, scrambled with ``seed`` so that each point is still uniform. The result is a
+    ``(num_samples, dim)`` float64 tensor on the cpu.
+
+    ``num_samples`` must be a power of 2, because only then are the points balanced. With ``2 ** m`` points, each of
+    the ``2 ** m`` equal intervals of a column has exactly one point. Boxes in several columns are balanced in a
+    similar, slightly weaker way. A number of points in between doesn't have this property.
+    """
+    if num_samples < 1 or num_samples & (num_samples - 1):
+        raise ValueError(f"Expected `num_samples` to be a power of 2, got {num_samples}.")
+    engine = torch.quasirandom.SobolEngine(dim, scramble=True, seed=seed)
+    return engine.draw(num_samples, dtype=torch.float64)
+
+
+def _uniform_to_normal(uniforms: torch.Tensor) -> torch.Tensor:
+    """Turns uniforms into standard-normals by the inverse cdf. It clamps them away from 0 and 1 first."""
+    return torch.special.ndtri(uniforms.clamp(_SOBOL_EPS, 1 - _SOBOL_EPS))
 
 
 def _matmul_per_row(mats: torch.Tensor, vecs: torch.Tensor) -> torch.Tensor:
