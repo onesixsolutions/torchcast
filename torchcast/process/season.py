@@ -139,9 +139,9 @@ class Season(Process):
         if start_offsets is None:
             raise RuntimeError(f"Process '{self.id}' requires `start_offsets`")
 
+        # not rounded: with a non-integer period the position within the cycle is fractional, and the rotation below
+        # takes real-valued offsets
         start_offsets = self._standardize_offsets(start_offsets)
-        # TODO: this is imprecise for non-integer periods
-        start_offsets = start_offsets.round()
         num_groups = len(start_offsets)
 
         if not self.linear_transition:
