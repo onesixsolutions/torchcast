@@ -16,38 +16,36 @@ _CLASS_MASS_FLOOR = 1e-12
 
 class MixtureModel(torch.nn.Module):
     """
-    Experimental. Mixture components for a state-space model: pass as the ``mixture`` argument of
-    :class:`.KalmanFilter` (or :class:`.BinomialFilter`). Owns the :class:`MixtureComponent` objects, the
-    :class:`RegimeTransition`, and the fixed table of regime-combos.
+    Experimental. The mixture components of a state-space model, which let some observations come from an
+    alternative regime (e.g. outliers) instead of moving the state. Pass it as the ``mixture`` argument of
+    :class:`.KalmanFilter` or :class:`.BinomialFilter`.
 
-    A combo is a tuple with one entry per mixture measure (in the order of ``self.mixture_measures``): one of that
-    measure's regimes (see :func:`get_regimes`) -- its :class:`.StandardRegime`, or one of its components. Measures
-    without components are always in the standard regime, and do not appear in the table. The first combo is always
-    all-standard.
+    It owns the :class:`MixtureComponent` objects, the :class:`RegimeTransition`, and a fixed table of
+    regime-combos. A combo has one entry per mixture measure, in the order of ``self.mixture_measures``. Each entry is
+    one of that measure's regimes (see :func:`get_regimes`), meaning its :class:`.StandardRegime` or one of its
+    components. Measures without components are always in the standard regime, so they aren't in the table. The first
+    combo is always all-standard.
 
     :param components: The mixture components. Mixture measures are ordered by their first appearance here.
     :param transition: A :class:`RegimeTransition`, controlling how combo-probabilities evolve over time. Defaults to
      :class:`StickyTransition`.
-    :param joseph_form: Whether the update-step for the *non-standard* regime-combos (those with any measure in a
-     component's regime) uses the Joseph form of the covariance update. (The standard regime's update follows the
-     model's ``joseph_form``.) With mixtures, the update runs once for each regime-combo, and the Joseph form's
-     intermediate results (kept for the backward pass) can dominate memory-use during training; ``False`` uses the
-     simpler ``P - K @ H @ P`` instead -- less memory (and compute), but less numerically robust. The non-standard
-     combos are the safer place for this: a component's extra variance makes their update better-conditioned, and
-     their covariances only matter in proportion to their posterior probability. Default True.
-    :param classes: Optional :class:`LatentClass` objects (at least two): latent classes of groups, each with its own
-     base-rate for each component (a discrete random effect on the base-rates). Default None (no classes; i.e. one).
-     With ``K`` classes, the table of combos is the ``core_combos`` repeated once per class (class-major: the first
-     ``len(core_combos)`` combos are in the first class, and so on; the class id is the last part of each of
-     ``self.labels``), and the base-rates are learned per class: each component's logit gets a per-class offset, and
-     the classes have prior logits (both fixed at 0 for the first class, for identifiability). Otherwise the classes
-     are the same: the ``transition`` is shared, applied within each class with that class's base-rates
-     (see :class:`RegimeTransition`), so its ``num_combos`` is the number of combos per class
-     (``len(self.core_combos)``); and groups never change class. The initial values come from each class's
-     ``membership_prob_init`` and ``relative_rate_init``; the latter is required for all but the first class, since
-     otherwise the classes would be symmetric. Only the bookkeeping of combo-probabilities grows with ``K``: combos
-     with the same observable regimes share a state-update and likelihood (see :func:`get_effective_combos`). Use
-     ``Predictions.latent_class_probs`` for the posterior probability of each class.
+    :param joseph_form: Whether the update-step for the non-standard regime-combos uses the Joseph form of the
+     covariance update. (The all-standard combo follows the model's ``joseph_form``.) With mixtures, the update runs
+     once per regime-combo, and the Joseph form's intermediate results, kept for the backward pass, can dominate
+     memory during training. ``False`` uses the simpler ``P - K @ H @ P``, which needs less memory and compute but is
+     less numerically robust. The non-standard combos are the safer place for that trade: a component's extra
+     variance makes their update better-conditioned, and their covariances only matter in proportion to their
+     posterior probability. Default True.
+    :param classes: Optional :class:`LatentClass` objects (at least two), which let groups differ in how often each
+     component occurs. This is a discrete random effect on the base-rates. With ``K`` classes, the table of combos is
+     ``core_combos`` repeated once per class, class-major: the first ``len(core_combos)`` combos are in the first
+     class, and so on. (Each of ``self.labels`` ends with the class's id.) Each component's logit gets a learned
+     per-class offset, and each class gets a learned prior logit. Both are fixed at 0 for the first class, so the
+     model is identified. The classes share the ``transition``, which is applied within each class (see
+     :class:`RegimeTransition`), and groups never change class. The extra cost of classes is small: combos with the
+     same observed regimes share a state-update and likelihood (see :func:`get_effective_combos`), so only the
+     bookkeeping of combo-probabilities grows with ``K``. Use ``Predictions.latent_class_probs`` for each group's
+     posterior probability of each class. Default None (no classes).
     """
 
     def __init__(self,
@@ -103,9 +101,9 @@ class MixtureModel(torch.nn.Module):
 
     def get_next_prior(self, posterior: torch.Tensor, base_probs: torch.Tensor) -> torch.Tensor:
         """
-        The combo-prior at the next timestep: ``self.transition`` applied to the combo-posterior. With latent
-        classes, it's applied within each class (see :class:`RegimeTransition`), so the probability of each class is
-        unchanged.
+        Applies ``self.transition`` to the combo-posterior, to get the combo-prior at the next timestep. With latent
+        classes, the transition applies within each class (see :class:`RegimeTransition`), so the probability of each
+        class doesn't change.
 
         :param posterior: A ``(num_groups, num_combos)`` tensor of combo-probabilities at the current timestep.
         :param base_probs: A ``(num_combos,)`` or ``(num_groups, num_combos)`` tensor, for the next timestep.
@@ -119,7 +117,8 @@ class MixtureModel(torch.nn.Module):
 
     def _initial_combo_probs(self, base_probs: torch.Tensor, num_groups: int) -> torch.Tensor:
         """
-        The transition's ``initial()`` (within each class, with latent classes).
+        Gets the combo-prior at the first timestep from the transition's ``initial()``, applied within each class if
+        there are latent classes.
         """
         if not self.has_classes:
             return self.transition.initial(base_probs, num_groups)
@@ -128,8 +127,8 @@ class MixtureModel(torch.nn.Module):
 
     def validate(self, measures: Sequence[str], non_gaussian_measures: Sequence[str] = ()) -> None:
         """
-        Called by the :class:`.StateSpaceModel`. Mixture measures must be measures of the model, with a gaussian
-        likelihood.
+        Checks that the mixture fits the model: each mixture measure must be one of the model's measures, with a
+        gaussian likelihood. The :class:`.StateSpaceModel` calls this.
 
         :param measures: The model's measures.
         :param non_gaussian_measures: Measures whose likelihood isn't gaussian (e.g. the binary measures of a
@@ -148,36 +147,37 @@ class MixtureModel(torch.nn.Module):
 
     @property
     def num_combos(self) -> int:
-        """The number of regime-combos: ``len(core_combos)``, times the number of latent classes."""
+        """The number of regime-combos, which is ``len(core_combos)`` times the number of latent classes."""
         return self._num_core_combos * self.num_classes
 
     def get_regimes(self, measure: str) -> list[RegimeType]:
         """
+        Returns a measure's regimes, starting with its :class:`.StandardRegime`, then its components.
+
         :param measure: A mixture measure.
-        :return: The measure's regimes: its :class:`.StandardRegime`, then its components.
         """
         k = self.mixture_measures.index(measure)
         return [self.standard_regimes[k]] + [c for c in self.components if c.measure == measure]
 
     def get_base_probs(self, component_X: Optional[Mapping[str, torch.Tensor]] = None) -> torch.Tensor:
         """
-        See ``_get_log_base_probs()``.
+        Returns the long-run probability of each combo. See ``_get_log_base_probs()``.
         """
         return self._get_log_base_probs(component_X).exp()
 
     def _get_log_base_probs(self, component_X: Optional[Mapping[str, torch.Tensor]] = None) -> torch.Tensor:
         """
-        Get the log-probability of each combo of regimes (like ``(measure1='standard', measure2='weird')``). This is
-        just the product (the sum, on the log-scale) of each independent regime probability, which can be predicted by a
-        model-matrix, ``component_X``.
+        Gets the long-run log-probability of each combo of regimes, e.g. ``(measure1='standard', measure2='weird')``.
 
-        :param component_X: Required if any components have predictors: the output of ``_get_component_X()`` (keyed
-         by ``qualified_id``), or slices of it (e.g. for one timestep), all with the same leading dims.
-        :return: The log long-run probability of each combo: a ``(num_combos,)`` tensor, or with predictors
-         ``(*leading_dims, num_combos)``. Regimes are independent across measures; within a measure, the standard
-         regime has logit 0 and each component has its own logit. With latent classes, this is the log prior
-         probability of the combo's class, plus the log-probability of its regimes given the class (whose logits add
-         the class's offsets to the components' logits).
+        Regimes are independent across measures, so a combo's log-probability is the sum of its regimes'. Within a
+        measure, the standard regime has logit 0 and each component has its own logit, which can depend on
+        predictors. With latent classes, it's the log prior probability of the combo's class, plus the
+        log-probability of its regimes given the class. Given the class, each component's logit has the class's
+        offset added.
+
+        :param component_X: Required if any components have predictors. It's the output of ``_get_component_X()``
+         (keyed by ``qualified_id``), or slices of it (e.g. for one timestep), all with the same leading dims.
+        :return: A ``(num_combos,)`` tensor, or ``(*leading_dims, num_combos)`` with predictors.
         """
         component_X = component_X or {}
 
@@ -212,16 +212,19 @@ class MixtureModel(torch.nn.Module):
 
     def get_effective_combos(self, measures: Sequence[str]) -> tuple[list[tuple[str, ...]], torch.Tensor]:
         """
-        When only a subset of measures is observed, combos that differ only in unobserved measures are
-        indistinguishable (they imply the same likelihood and the same state-update). So each 'effective' combo (aka a
-        hypothesis) stands for one or more combos: those that are indistinguishable given ``measures``.
+        Groups the combos that can't be told apart given the observed measures, so each group needs only one
+        state-update and likelihood.
 
-        :param measures: The measures observed.
-        :return: A tuple of two items. The first is a list of the unique 'effective' combos -- each a tuple of the
-         ``qualified_id`` of each component that's in effect, i.e. for the observed measures that are in a
-         non-standard regime; the first is always the empty tuple (all-standard). The second is a ``(num_combos,)``
-         long tensor mapping each combo to its effective combo (an index into the first item). The class doesn't
-         affect the likelihood or state-update, so each class's combos map to the same effective combos.
+        When some measures are missing, combos that differ only in those measures imply the same likelihood and the
+        same state-update. Each 'effective' combo (aka a hypothesis) stands for all the combos that are
+        indistinguishable given ``measures``. The class doesn't affect the likelihood or the state-update either, so
+        each class's combos map to the same effective combos.
+
+        :param measures: The observed measures.
+        :return: A tuple of two items. The first is a list of the unique effective combos. Each is a tuple with the
+         ``qualified_id`` of each component in effect, i.e. one for each observed measure that's in a non-standard
+         regime. The first is always the empty tuple (all-standard). The second item is a ``(num_combos,)`` long
+         tensor, mapping each combo to its effective combo (an index into the first item).
         """
         effective: list[tuple[str, ...]] = [()]
         mapping = []
@@ -238,11 +241,13 @@ class MixtureModel(torch.nn.Module):
                           measures: Sequence[str],
                           like: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """
+        Gets how an effective combo changes each measure's prediction: an offset to its measured-mean, and a
+        variance to add to its measurement-noise. Both are zero for measures in the standard regime.
+
         :param components: The ``qualified_id`` of each component that's in effect.
-        :param measures: The (observed) measures.
-        :param like: A tensor whose dtype/device to use.
-        :return: Two ``(num_measures,)`` tensors: the offset to the measured-mean, and the variance to add to the
-         measurement-noise, for each measure.
+        :param measures: The observed measures.
+        :param like: A tensor whose dtype and device to use.
+        :return: Two ``(num_measures,)`` tensors, the offsets and the extra variances.
         """
         zero = torch.zeros((), dtype=like.dtype, device=like.device)
         shift, extra_var = [zero] * len(measures), [zero] * len(measures)
@@ -254,12 +259,12 @@ class MixtureModel(torch.nn.Module):
 
     def get_standard_probs(self, combo_probs: torch.Tensor, measures: Sequence[str]) -> torch.Tensor:
         """
-        The probability that each measure is in its standard regime.
+        Returns the probability that each measure is in its standard regime. It's always 1 for measures without
+        mixture components.
 
         :param combo_probs: A ``(num_groups, num_combos)`` tensor of combo-probabilities.
         :param measures: The measures to return probabilities for.
-        :return: A ``(num_groups, len(measures))`` tensor with the probability that each measure is in its standard
-         regime (always 1 for measures without mixture components).
+        :return: A ``(num_groups, len(measures))`` tensor.
         """
         mask = torch.ones((self._num_core_combos, len(measures)), dtype=combo_probs.dtype, device=combo_probs.device)
         for j, measure in enumerate(measures):
@@ -274,12 +279,14 @@ class MixtureModel(torch.nn.Module):
                 num_groups: int,
                 num_timesteps: int) -> tuple[torch.Tensor, Sequence[torch.Tensor], set[str]]:
         """
-        For a model's ``forward()``: the combo-prior for the first timestep, and the base-rates for the combo-prior
-        at each timestep (``base_probs[t]``; time-varying if any components have predictors).
+        Sets up the regime-probabilities for a model's ``forward()``. It returns the combo-prior for the first
+        timestep, and the base-rates for each timestep (``base_probs[t]``), which vary over time if any components
+        have predictors.
 
         :param kwargs: The ``forward()`` kwargs, which may include the components' predictors.
-        :param init_combo_probs: The ``combo_probs`` of ``forward()``'s ``initial_state``, if any (evolved one step by
-         the transition, like the mean/cov of ``initial_state``).
+        :param init_combo_probs: The ``combo_probs`` of ``forward()``'s ``initial_state``, if any. Like the mean and
+         cov of ``initial_state``, they're for the time before the first timestep, so the transition evolves them one
+         step.
         :return: ``(combo_prior, base_probs, used_keys)``, where ``used_keys`` are the kwargs used.
         """
         component_X, used_keys = self._get_component_X(kwargs)
@@ -312,11 +319,11 @@ class MixtureModel(torch.nn.Module):
 
     def _get_component_X(self, kwargs: Mapping) -> tuple[dict[str, torch.Tensor], set[str]]:
         """
-        Pick out the predictors of components' base-rates from the model's ``forward()`` kwargs.
+        Picks out the predictors of components' base-rates from the model's ``forward()`` kwargs.
 
         :param kwargs: The keyword-arguments.
-        :return: A tuple of (1) a dictionary mapping the ``qualified_id`` of each component with predictors to its
-         ``(num_groups, num_timesteps, num_predictors)`` tensor, and (2) the keys used.
+        :return: A tuple of two items. The first is a dictionary mapping the ``qualified_id`` of each component with
+         predictors to its ``(num_groups, num_timesteps, num_predictors)`` tensor. The second is the keys used.
         """
         out, used = {}, set()
         for component in self.components:
@@ -349,16 +356,16 @@ class MixtureModel(torch.nn.Module):
     @property
     def _num_core_combos(self) -> int:
         """
-        The number of combos of one regime per measure, i.e. within each latent class (``num_combos`` without classes).
+        The number of combos within each latent class (one regime per measure). Without classes, it's ``num_combos``.
         """
         return len(self.core_combos)
 
     @property
     def _class_log_prior(self) -> torch.Tensor:
         """
-        :return: A ``(num_classes,)`` tensor: the log prior probability of each latent class (with classes), i.e. the
-         learned share of groups in each class, before seeing any of their data. Compare
-         ``Predictions.latent_class_probs``, each group's posterior.
+        The log prior probability of each latent class, as a ``(num_classes,)`` tensor. It's the learned share of
+        groups in each class, before seeing any of their data. ``Predictions.latent_class_probs`` has each group's
+        posterior.
         """
         all_prior_logits = torch.cat([torch.zeros_like(self._class_prior_logits[:1]), self._class_prior_logits])
         return torch.log_softmax(all_prior_logits, 0)
@@ -388,13 +395,12 @@ class MixtureModel(torch.nn.Module):
 
     def _split_classes(self, probs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """
-        Given each ``comboXclass`` probability, split into (1) the probability of each class, (2) the probability of
-        each combo *given* its class.
+        Splits the joint probability of each combo and class into the probability of each class, and the probability
+        of each combo given its class. The second is laid out so that a transition sees each class as another group.
 
         :param probs: A ``(num_groups, num_combos)`` tensor of combo-probabilities.
-        :return: Two items: (1) the ``(num_groups, num_classes, 1)`` probability of each class; (2) the
-         ``(num_groups * num_classes, num_core_combos)`` probabilities of the combos given each class (the classes
-         folded into the rows, so a transition sees them as more groups).
+        :return: Two items. The first is the ``(num_groups, num_classes, 1)`` probability of each class. The second
+         is the ``(num_groups * num_classes, num_core_combos)`` probability of each combo given each class.
         """
         by_class = self._by_class(probs)
         class_mass = by_class.sum(-1, keepdim=True)
@@ -409,7 +415,7 @@ class MixtureModel(torch.nn.Module):
     @staticmethod
     def _merge_classes(class_mass: torch.Tensor, within: torch.Tensor) -> torch.Tensor:
         """
-        The inverse of ``_split_classes()``: back to a ``(num_groups, num_combos)`` tensor.
+        Undoes ``_split_classes()``, returning a ``(num_groups, num_combos)`` tensor.
         """
         return (class_mass * within.unflatten(0, class_mass.shape[:2])).flatten(-2)
 
@@ -476,31 +482,31 @@ class MixtureModel(torch.nn.Module):
 
     def _get_class_probs(self, combo_probs: torch.Tensor) -> torch.Tensor:
         """
-        The combo-probabilities are joint probabilities of (the regimes, the class), so a class's probability is the
-        sum over the combos in that class. E.g. with classes ``a`` and ``b`` and one mixture measure, the combos are
-        ``[(std, a), (low, a), (std, b), (low, b)]``, and ``P(a) = P(std, a) + P(low, a)``. See
-        ``Predictions.latent_class_probs``.
+        Returns the probability of each latent class, as used by ``Predictions.latent_class_probs``.
+
+        The combo-probabilities are joint probabilities of the regimes and the class, so a class's probability is the
+        sum over its combos. For example, with classes ``a`` and ``b`` and one mixture measure, the combos are
+        ``[(std, a), (low, a), (std, b), (low, b)]``, and ``P(a) = P(std, a) + P(low, a)``.
 
         :param combo_probs: A ``(..., num_combos)`` tensor of combo-probabilities.
-        :return: A ``(..., num_classes)`` tensor: the probability of each latent class.
+        :return: A ``(..., num_classes)`` tensor.
         """
         return self._by_class(combo_probs).sum(-1)
 
     def _by_class(self, probs: torch.Tensor) -> torch.Tensor:
         """
-        Reshape ``probs`` from a class-major ``(..., num_combos)`` tensor (with ``num_combos =
-        num_core_combos * num_classes``) into a ``(..., num_classes, num_core_combos)`` tensor.
+        Reshapes combo-probabilities so that the class has its own dimension.
 
-        :param probs: A ``(..., num_combos)`` tensor; ``num_combos`` is class-major (the first ``num_core_combos``
-         combos are in the first class, and so on).
+        :param probs: A ``(..., num_combos)`` tensor, class-major: the first ``num_core_combos`` combos are in the
+         first class, and so on.
         :return: A ``(..., num_classes, num_core_combos)`` view.
         """
         return probs.unflatten(-1, (self.num_classes, self._num_core_combos))
 
     def repeat_per_class(self, x: torch.Tensor) -> torch.Tensor:
         """
-        For things computed per core-combo that don't depend on the class (e.g. a combo's offsets): repeat them for
-        each class, class-major.
+        Repeats something computed per core-combo (e.g. a combo's offsets) for each class, class-major. Use it for
+        things that don't depend on the class.
 
         :param x: A ``(num_core_combos, ...)`` tensor.
         :return: A ``(num_combos, ...)`` tensor.

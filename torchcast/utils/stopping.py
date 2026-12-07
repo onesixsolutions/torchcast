@@ -6,15 +6,19 @@ import torch
 
 class Stopping:
     """
-    Allows control of convergence/stopping for the `fit()` method in state-space models.
+    The convergence rules for a state-space model's ``fit()``. Pass one (or a dict of its arguments) as
+    ``fit(stopping=...)``.
 
-    :param abstol: The absolute tolerance.
-    :param patience: How many iterations monitored metrics need to change less than ``abstol`` before we stop.
-    :param monitor_loss: Should loss be monitored as part of convergence checks?
-    :param monitor_params: If ``True``, all parameters will be monitored. If a list of names, only those
-     parameters will be monitored. Can also be a function that takes a param-name and returns true/false.
-    :param max_iter: The maximum number of iterations after which training will be stopped regardless of convergence.
-    :param module: The module whose parameters are being optimized. Required if ``monitor_params`` is not ``False``.
+    Training stops once the monitored values (the loss, the parameters, or both) have changed by less than
+    ``abstol`` for ``patience`` iterations in a row, or after ``max_iter`` iterations.
+
+    :param abstol: The largest absolute change that counts as converged.
+    :param patience: How many iterations in a row the monitored values must change less than ``abstol``.
+    :param monitor_loss: Whether to monitor the loss.
+    :param monitor_params: Whether to monitor the parameters. ``True`` monitors all of them. You can also pass a list
+     of parameter names, or a function that takes a parameter's name and returns whether to monitor it.
+    :param max_iter: The number of iterations after which training stops, converged or not.
+    :param module: The module whose parameters are being optimized. Required if ``monitor_params`` isn't ``False``.
     """
 
     def __init__(self,

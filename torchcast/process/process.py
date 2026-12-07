@@ -8,12 +8,14 @@ from .utils import StateElement, ProcessKwarg
 
 class Process(torch.nn.Module):
     """
-    This is the base class. The process is defined by the state-elements it generates predictions for. It generates
-    two kinds of predictions: (1) the measurement matrix, (2) the transition matrix.
+    The base class for processes, the building blocks of a model's latent state. Subclass it to write your own.
 
-    :param id: Unique identifier for the process
-    :param state_elements: List of ``StateElement``s.
-    :param measure: The name of the measure for this process.
+    A process is defined by its state-elements. From them, it builds its part of the model's measurement matrix
+    (how the state shows up in the measure) and of its transition matrix (how the state evolves).
+
+    :param id: A unique identifier for the process.
+    :param state_elements: The process's ``StateElement`` objects.
+    :param measure: The name of the measure this process belongs to. Can be omitted if the model has one measure.
     """
 
     linear_measurement = True
@@ -74,8 +76,9 @@ class Process(torch.nn.Module):
     @property
     def measurement_kwargs(self) -> Sequence[ProcessKwarg]:
         """
-        List of `ProcessKwarg`s specifying required keyword-arguments for ``get_measurement_matrix()`` (or
-        ``prepare_measurement_cache()`` if non-linear).
+        The keyword-arguments this process needs from the model's ``forward()``, as ``ProcessKwarg`` objects. The
+        model passes them to ``get_measurement_matrix()``, or to ``prepare_measurement_cache()`` for a nonlinear
+        process.
         """
         return []
 
@@ -94,36 +97,35 @@ class Process(torch.nn.Module):
 
     def prepare_measurement_cache(self, **kwargs) -> dict:
         """
-        For processes with a linear measurement function, we can compute the measurement matrix for all groups*times
-        at the outset, which is more efficient than doing it for each timestep. However, for processes with non-linear
-        measure-funs, we need to (a) apply our measurement-fun to the state-mean at each timestep separately, and
-        (b) compute the jacobian of the measurement-fun at each timestep separately (since it depends on the mean).
+        Lets a nonlinear process do its per-forward-pass setup once, rather than at every timestep. The returned
+        dict is passed to ``get_measured_mean()`` and ``get_measurement_jacobian()``.
 
-        Nevertheless, there might be some computations that can be done for all groups*times at the outset. For example,
-        for a saturated linear model, we still want to validate the model-matrix and "unbind" it into a list for each
-        timestep, so we can efficiently index into that. This method allows us to do any of those pre-computations then
-        store that dict, to be passed later to ``get_measured_mean()`` and ``get_measurement_jacobian()``.
+        A linear process builds its measurement matrix for all groups and times at the outset. A nonlinear process
+        can't, because its measured-mean and jacobian depend on the state-mean at each timestep. But some of the work
+        can still be done up front. For example, :class:`.SaturatedLinearModel` validates its model-matrix and splits
+        it into a list with one tensor per timestep, which is cheap to index into.
         """
         raise NotImplementedError
 
     def get_measured_mean(self, mean: torch.Tensor, time: Optional[int], cache: dict) -> torch.Tensor:
         """
-        Take the state-mean and apply the measurement function to it.
+        Applies a nonlinear process's measurement function to the state-mean.
 
         :param mean: The state-mean at the given time.
-        :param time: The current time-step. This is used to index into the cache. Must support time=None for the case
-         when `mean` isn't a single timepoint but a group*time*etc tensor.
+        :param time: The current time-step, used to index into the cache. Must also support ``time=None``, for when
+         ``mean`` covers all times, e.g. a flattened ``(num_groups * num_timesteps, ...)`` tensor.
         :param cache: A dictionary returned by ``prepare_measurement_cache()``.
         """
         raise NotImplementedError
 
     def get_measurement_jacobian(self, mean: torch.Tensor, time: Optional[int], cache: dict) -> torch.Tensor:
         """
-        Take the state-mean and compute the jacobian of the measurement function at that mean.
+        Computes the jacobian of a nonlinear process's measurement function at the state-mean. This is the
+        linearization the extended kalman filter uses.
 
         :param mean: The state-mean at the given time.
-        :param time: The current time-step. This is used to index into the cache. Must support time=None for the case
-         when `mean` isn't a single timepoint but a group*time*etc tensor.
+        :param time: The current time-step, used to index into the cache. Must also support ``time=None``, for when
+         ``mean`` covers all times, e.g. a flattened ``(num_groups * num_timesteps, ...)`` tensor.
         :param cache: A dictionary returned by ``prepare_measurement_cache()``.
         """
         raise NotImplementedError

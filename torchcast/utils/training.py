@@ -1,10 +1,9 @@
 """
-These are simple training classes for PyTorch models, with specialized subclasses for torchcast's model-classes (i.e.,
-when the data are too big for the ``StateSpaceModel.fit()`` method). Additionally, there is a
-special class for training neural networks to embed complex seasonal patterns into lower dimensional embeddings.
+Simple training loops for PyTorch models, including torchcast's models when the data are too big for
+``StateSpaceModel.fit()``. There are also trainers for neural networks that embed predictors (e.g. complex seasonal
+patterns) into a few dimensions, for use in a state-space model.
 
-While the classes in this module are helpful for quick development, they are not necessarily meant to replace more
-sophisticated tools (e.g. PyTorch Lightning) in more complex settings.
+These are meant for quick development. In more complex settings, tools like PyTorch Lightning may serve you better.
 """
 import warnings
 from itertools import zip_longest
@@ -88,8 +87,8 @@ class BaseTrainer:
 
 class SimpleTrainer(BaseTrainer):
     """
-    A simple trainer for a standard nn.Module (not a state-space model). Note: this is meant to be helpful for quick
-    development, it's not meant to replace better tools (e.g. PyTorch Lightning) in more complex settings.
+    A trainer for an ordinary ``nn.Module`` (not a state-space model), on batches of ``(inputs, targets)``. It's
+    meant for quick development; in more complex settings, tools like PyTorch Lightning may serve you better.
 
     Usage:
 
@@ -134,9 +133,8 @@ class SimpleTrainer(BaseTrainer):
 
 class StateSpaceTrainer(BaseTrainer):
     """
-    A trainer for a :class:`torchcast.state_space.StateSpaceModel`. This is for contexts in which the data are too
-    large for ``StateSpaceModel.fit()`` to be practical. Rather than the base DataLoader, this class takes a
-    :class:`torchcast.utils.TimeSeriesDataLoader`.
+    A trainer for a :class:`torchcast.state_space.StateSpaceModel` in batches, for data too large for
+    ``StateSpaceModel.fit()``. It iterates over a :class:`torchcast.utils.TimeSeriesDataLoader`.
 
     Usage:
 
@@ -146,18 +144,21 @@ class StateSpaceTrainer(BaseTrainer):
         from torchcast.utils import TimeSeriesDataLoader
         from torchcast.process import LocalTrend
 
-        my_dl = TimeSeriesDataLoader.from_dataframe(my_df)
-        my_model = KalmanFilter(processes=[LocalTrend(id='trend')])
+        my_dl = TimeSeriesDataLoader.from_dataframe(
+            my_df, group_colname='group', time_colname='time', dt_unit='h', measure_colnames=['y'], batch_size=50
+        )
+        my_model = KalmanFilter(measures=['y'], processes=[LocalTrend(id='trend')])
         my_trainer = StateSpaceTrainer(module=my_model)
         for loss in my_trainer(my_dl, forward_kwargs={'n_step' : 14*7*24, 'every_step' : False}):
             # log the loss, early-stopping, etc.
 
 
     :param module: A ``StateSpaceModel`` instance (e.g. ``KalmanFilter`` or ``ExpSmoother``).
-    :param dataset_to_kwargs: A callable that takes a :class:`torchcast.utils.TimeSeriesDataset` and returns a dictionary
-     of keyword-arguments to pass to each call of the module's ``forward`` method. If left unspecified and the batch
-     has a 2nd tensor, will pass ``tensor[1]`` as the ``X`` keyword.
-    :param optimizer: An optimizer (or a class to instantiate an optimizer). Default is :class:`torch.optim.Adam`.
+    :param dataset_to_kwargs: How to turn a batch's extra tensors into keyword-arguments for the model's
+     ``forward()``. Pass a list of names, one for each tensor after the first. Or pass a function that takes the
+     :class:`torchcast.utils.TimeSeriesDataset` and returns a dictionary of keyword-arguments. By default, a second
+     tensor is passed as ``X``.
+    :param optimizer: An optimizer, or an optimizer class to instantiate. Default is :class:`torch.optim.Adam`.
     """
 
     def __init__(self,
@@ -229,15 +230,17 @@ def _default_getX(batch: TimeSeriesDataset) -> torch.Tensor:
 
 class ModelMatEmbeddingsTrainer(BaseTrainer):
     """
-    This trainer is designed to train a :class:`torch.nn.Module` to take a model-matrix of predictors and place them in
-    a lower-dimensional space such that a linear regression can effectively predict the target. This is useful in the
-    context of state-space models, since those capture linear relationships.
+    A trainer for a module that embeds many predictors into a few dimensions, so that a linear model of the
+    embedding predicts the target well. State-space models are linear in their predictors, so such an embedding can
+    then be their predictors.
+
+    During training, we fit a separate least-squares regression of the target on the embedding for each group, and
+    the loss is that regression's prediction error.
 
     :param module: A ``torch.nn.Module`` that takes a model-matrix and returns a lower-dimensional embedding.
     :param loss_fn: A loss function. Default is :class:`torch.nn.MSELoss`.
-    :param getX: A callable that takes a :class:`torchcast.utils.TimeSeriesDataset` and returns the original
-     model-matrix tensor for passing to ``module``. If left unspecified, will assume the model-matrix is the 2nd
-     tensor in ``batch.tensors``.
+    :param getX: A function that takes a :class:`torchcast.utils.TimeSeriesDataset` and returns the model-matrix to
+     pass to ``module``. By default, the batch's second tensor.
     """
 
     def __init__(self,
@@ -266,13 +269,13 @@ class ModelMatEmbeddingsTrainer(BaseTrainer):
                   X: torch.Tensor,
                   prior_precision: Optional[torch.Tensor] = None) -> torch.Tensor:
         """
-        Given tensors y,X in the format expected by ``StateSpaceModel`` -- 3D arrays with groups*times*measures --
-        return the solutions to a linear-model for each group.
+        Fits a least-squares regression of ``y`` on ``X`` for each group, skipping missing values in ``y``.
 
-        :param y: A 3d tensor of time-series values.
-        :param X: A 3d tensor of predictors.
-        :param prior_precision: Optional. A penalty matrix.
-        :return: The solution.
+        :param y: A ``(num_groups, num_timesteps, 1)`` tensor of time-series values.
+        :param X: A ``(num_groups, num_timesteps, num_predictors)`` tensor of predictors.
+        :param prior_precision: Optionally, a ``(num_predictors, num_predictors)`` penalty matrix (as in ridge
+         regression).
+        :return: A ``(num_groups, num_predictors, 1)`` tensor of coefficients.
         """
 
         # handling nans requires flattening + scatter_add:
@@ -308,14 +311,14 @@ class ModelMatEmbeddingsTrainer(BaseTrainer):
                            add_bias: bool = True,
                            prior_precision: Optional[torch.Tensor] = None) -> torch.Tensor:
         """
-        Given tensors y,X in the format expected by ``StateSpaceModel`` -- 3D arrays with groups*times*measures --
-        solve the linear-model for each group, then generate predictions from these.
+        Fits a least-squares regression of ``y`` on ``X`` for each group (see ``_l2_solve``), and returns its
+        predictions.
 
-        :param y: A 3d tensor of time-series values.
-        :param X: A 3d tensor of predictors.
-        :param add_bias: Whether to add a bias-term.
-        :param prior_precision: Optional. A penalty matrix.
-        :return: A tensor with the same dimensions as ``y`` with the predictions.
+        :param y: A ``(num_groups, num_timesteps, 1)`` tensor of time-series values.
+        :param X: A ``(num_groups, num_timesteps, num_predictors)`` tensor of predictors.
+        :param add_bias: Whether to add an intercept.
+        :param prior_precision: Optionally, a penalty matrix (see ``_l2_solve``).
+        :return: A tensor with the same shape as ``y``.
         """
         if add_bias:
             X = torch.cat([torch.ones_like(X[..., :1]), X], -1)
@@ -340,8 +343,8 @@ class ModelMatEmbeddingsTrainer(BaseTrainer):
 
     def predict(self, batch: TimeSeriesDataset) -> torch.Tensor:
         """
-        Since this requires passing `y` it's not really useful genuine prediction, but is primarily for
-        visualizing/sanity-checking outputs after/during training.
+        Returns the per-group regression's predictions from the embedding, e.g. to check them during or after
+        training. It needs the batch's actual values to fit the regression, so it can't forecast.
         """
         X, y = self._getXy(batch)
         emb = self.module(X)
@@ -350,8 +353,12 @@ class ModelMatEmbeddingsTrainer(BaseTrainer):
 
 class SeasonalEmbeddingsTrainer(ModelMatEmbeddingsTrainer):
     """
-    This trainer teaches a module to embed complex seasonal patterns (e.g. cycles on the yearly, weekly, daily level)
-    into a lower-dimensional space.
+    A trainer for a module that embeds complex seasonal patterns (e.g. yearly, weekly and daily cycles) into a few
+    dimensions, for use as a state-space model's predictors.
+
+    The module's input is fourier-series features of each timestep's datetime, with ``yearly``, ``weekly`` and
+    ``daily`` sine/cosine pairs for those cycles (plus a batch's second tensor, if any). See
+    :class:`ModelMatEmbeddingsTrainer` for how it's trained.
     """
 
     def __init__(self,
