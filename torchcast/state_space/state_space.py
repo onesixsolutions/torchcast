@@ -169,6 +169,7 @@ class StateSpaceModel(torch.nn.Module):
 
         init_combo_probs = getattr(initial_state, 'combo_probs', None)
         init_scaling = getattr(initial_state, 'scaling', None)
+        init_offset_state = getattr(initial_state, 'offset_state', None)
         initial_state = self._prepare_initial_state(
             initial_state,
             start_offsets=start_offsets,
@@ -180,6 +181,8 @@ class StateSpaceModel(torch.nn.Module):
                 init_combo_probs = repeat(init_combo_probs, simulate, dim=0)
             if init_scaling is not None:
                 init_scaling = {k: repeat(v, simulate, dim=0) for k, v in init_scaling.items()}
+            if init_offset_state is not None:
+                init_offset_state = {k: repeat(v, simulate, dim=0) for k, v in init_offset_state.items()}
             if start_offsets is not None:  # need to repeat for passing to predictions.set_metadata
                 start_offsets = repeat(np.asarray(start_offsets), simulate, dim=0)
 
@@ -248,6 +251,7 @@ class StateSpaceModel(torch.nn.Module):
             kwargs, init_combo_probs=init_combo_probs, num_groups=num_groups, num_timesteps=out_timesteps
         )
         used_keys.update(mixture_keys)
+        offset_state = self._prepare_offset_state(init_offset_state, num_groups=num_groups, like=meanu)
         unused_kwargs = set(kwargs) - used_keys
         if unused_kwargs:
             raise RuntimeError(f"Unexpected kwargs in {type(self).__name__}.forward(): {set(unused_kwargs)})")
@@ -263,6 +267,8 @@ class StateSpaceModel(torch.nn.Module):
         cov1s = []
         combo1s = []
         combous = []
+        offset_states1 = []  # the adaptive offsets' state before each step's update
+        offset_statesu = []  # ... and after
         for t in range(out_timesteps):
             tmask = (t <= last_measured_per_group)
             mean1step, transition_mat = transition_model(meanu, time=t, mask=tmask)
@@ -278,6 +284,7 @@ class StateSpaceModel(torch.nn.Module):
             scale1s.append(scaling1step)
             scaling_states1.append(self._get_scaling_state(scaling1step, num_groups, like=mean1step))
             combo1s.append(combo_prior)
+            offset_states1.append(offset_state)
 
             combo_post = combo_prior  # unless updated below
             if simulate:
@@ -298,6 +305,9 @@ class StateSpaceModel(torch.nn.Module):
             elif t < len(inputs):
                 measured_mean, measure_mat = measurement_model(mean1step, time=t)
                 measure_cov = self._apply_cov_scaling(measure_covs[t], scaling1step)
+                offset_multipliers = None
+                if offset_state is not None:
+                    offset_multipliers = self.mixture.get_offset_multipliers(offset_state)
                 state = self._update_step_with_nans(
                     input=inputs[t],
                     mean=mean1step,
@@ -307,10 +317,19 @@ class StateSpaceModel(torch.nn.Module):
                     measure_cov=measure_cov,
                     nan_groups=nan_groups[t],
                     combo_prior=combo_prior,
+                    offset_multipliers=offset_multipliers,
                     **{k: v[t] for k, v in update_kwargs.items()}
                 )
                 meanu, covu = state
                 combo_post = state.combo_probs
+                if offset_state is not None:
+                    offset_state = self.mixture.update_offset_state(
+                        offset_state,
+                        input=inputs[t],
+                        measured_mean=measured_mean,
+                        combo_post=combo_post,
+                        measures=self.measures
+                    )
                 scaling1step = self._get_scaling_multi(measured_mean, inputs[t], combo_probs=combo_post)
             else:
                 meanu, covu = mean1step, cov1step
@@ -318,6 +337,7 @@ class StateSpaceModel(torch.nn.Module):
             meanus.append(meanu)
             covus.append(covu)
             combous.append(combo_post)
+            offset_statesu.append(offset_state)
             scaling_statesu.append(self._get_scaling_state(scaling1step, num_groups, like=mean1step))
             if self.mixture is not None and t + 1 < out_timesteps:
                 combo_prior = self.mixture.get_next_prior(combo_post, base_probs[t + 1])
@@ -327,6 +347,7 @@ class StateSpaceModel(torch.nn.Module):
         covps = {}
         combops = {}
         scalingps = {}  # (the state of the update each prediction was rolled forward from)
+        offsetps = {}  # (likewise: the adaptive offsets don't change without observations)
         for t1 in range(out_timesteps):
             # tu: time of update
             # t1: time of 1step
@@ -358,6 +379,7 @@ class StateSpaceModel(torch.nn.Module):
                         covps[tu_h] = covp
                         combops[tu_h] = combop
                         scalingps[tu_h] = scaling_states1[t1]
+                        offsetps[tu_h] = offset_states1[t1]
                         measure_covs[tu_h] = self._apply_cov_scaling(measure_covs[tu_h], scaling)
                     else:
                         # n_step>1 generally should only assign to meanps when tu_h = tu + n_step;
@@ -366,14 +388,14 @@ class StateSpaceModel(torch.nn.Module):
                         assert every_step
 
         preds = [
-            StateTuple(meanps[t], covps[t], combo_probs=combops[t], scaling=scalingps[t])
+            StateTuple(meanps[t], covps[t], combo_probs=combops[t], scaling=scalingps[t], offset_state=offsetps[t])
             for t in range(out_timesteps)
         ]
 
         if include_updates_in_output:
             updates = [
-                StateTuple(m, c, combo_probs=r, scaling=s)
-                for m, c, r, s in zip(meanus, covus, combous, scaling_statesu)
+                StateTuple(m, c, combo_probs=r, scaling=s, offset_state=o)
+                for m, c, r, s, o in zip(meanus, covus, combous, scaling_statesu, offset_statesu)
             ]
         else:
             updates = None
@@ -673,6 +695,29 @@ class StateSpaceModel(torch.nn.Module):
             kwargs, init_combo_probs=init_combo_probs, num_groups=num_groups, num_timesteps=num_timesteps
         )
 
+    def _prepare_offset_state(self,
+                              init_offset_state: Optional[dict[str, torch.Tensor]],
+                              num_groups: int,
+                              like: torch.Tensor) -> Optional[dict[str, torch.Tensor]]:
+        """
+        For models whose mixture components have an ``adaptive_offset``: their per-group state for the first step,
+        continued from ``initial_state`` if it carries one (e.g. from ``get_state_at_times()``), otherwise fresh.
+
+        :return: A dict of ``(num_groups, 2)`` tensors (see :class:`.AdaptiveOffset`); None without adaptive offsets.
+        """
+        if self.mixture is None or not self.mixture.has_adaptive_offsets:
+            if init_offset_state is not None:
+                raise ValueError("`initial_state` has an `offset_state`, but this model has no adaptive offsets.")
+            return None
+        if init_offset_state is None:
+            return self.mixture.get_initial_offset_state(num_groups, like=like)
+        expected = {c.qualified_id for c in self.mixture.adaptive_components}
+        if set(init_offset_state) != expected:
+            raise ValueError(
+                f"`initial_state.offset_state` has {sorted(init_offset_state)}, but expected {sorted(expected)}."
+            )
+        return {k: v.expand(num_groups, -1) for k, v in init_offset_state.items()}
+
     def _parse_kwargs(self,
                       num_groups: int,
                       num_timesteps: int,
@@ -743,6 +788,7 @@ class StateSpaceModel(torch.nn.Module):
                                measure_cov: torch.Tensor,
                                nan_groups: Optional[Sequence[tuple[torch.Tensor, Optional[torch.Tensor]]]] = None,
                                combo_prior: Optional[torch.Tensor] = None,
+                               offset_multipliers: Optional[torch.Tensor] = None,
                                **kwargs) -> StateTuple:
         """
         Calls ``_update_step()`` once for each group of rows sharing a pattern of missing measures, with the
@@ -750,11 +796,15 @@ class StateSpaceModel(torch.nn.Module):
 
         :param combo_prior: If the model has mixture components, a ``(num_groups, num_combos)`` tensor of prior
          combo-probabilities.
+        :param offset_multipliers: If any mixture component has an ``adaptive_offset``, a ``(num_groups,
+         num_adaptive_components)`` tensor of per-group multipliers on their offsets.
         :return: A ``StateTuple``. If ``combo_prior`` was passed, its ``combo_probs`` is the posterior (rows with no
          observed measures keep their prior).
         """
         if combo_prior is not None:
             kwargs['combo_prior'] = combo_prior
+        if offset_multipliers is not None:
+            kwargs['offset_multipliers'] = offset_multipliers
 
         if nan_groups is None:
             nan_groups = get_nan_groups(torch.isnan(input))
@@ -791,6 +841,8 @@ class StateSpaceModel(torch.nn.Module):
             if combo_prior is not None:
                 # handled here, since `_mask_mats` only subsets extra kwargs when masks is None:
                 masked['combo_prior'] = combo_prior[groups]
+            if offset_multipliers is not None:
+                masked['offset_multipliers'] = offset_multipliers[groups]
 
             state = _as_state_tuple(self._update_step(
                 mean=mean[groups],
