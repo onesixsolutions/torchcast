@@ -276,6 +276,7 @@ class KalmanFilter(StateSpaceModel):
                      measure_cov: torch.Tensor,
                      val_idx: Optional[torch.Tensor] = None,
                      combo_prior: Optional[torch.Tensor] = None,
+                     offset_multipliers: Optional[torch.Tensor] = None,
                      **kwargs) -> 'StateTuple':
         input, measured_mean, measure_cov = self._prepare_update(
             input=input,
@@ -303,6 +304,7 @@ class KalmanFilter(StateSpaceModel):
             measure_cov=measure_cov,
             measures=self.measures if val_idx is None else [self.measures[i] for i in val_idx.tolist()],
             combo_prior=combo_prior,
+            offset_multipliers=offset_multipliers,
         )
 
     def _prepare_update(self,
@@ -363,7 +365,8 @@ class KalmanFilter(StateSpaceModel):
                         measure_mat: torch.Tensor,
                         measure_cov: torch.Tensor,
                         measures: Sequence[str],
-                        combo_prior: torch.Tensor) -> 'StateTuple':
+                        combo_prior: torch.Tensor,
+                        offset_multipliers: Optional[torch.Tensor] = None) -> 'StateTuple':
         """
         Update step when there are mixture components. Each effective combo (aka hypothesis; see
         ``MixtureModel.get_effective_combos``) offsets the measured-mean of measures in a non-standard regime by their
@@ -373,6 +376,8 @@ class KalmanFilter(StateSpaceModel):
         :param measures: The measures in ``input`` (i.e. excluding any dropped because they were nan).
         :param combo_prior: A ``(num_groups, num_combos)`` tensor with the prior probability of each combo (from the
          regime-transition).
+        :param offset_multipliers: If any component has an ``adaptive_offset``, a ``(num_groups,
+         num_adaptive_components)`` tensor of per-group multipliers on their offsets (so the shift is per group).
         :return: The collapsed state, with ``combo_probs`` set to the ``(num_groups, num_combos)`` posterior.
         """
         log_prior = combo_prior.clamp_min(1e-30).log()
@@ -401,9 +406,13 @@ class KalmanFilter(StateSpaceModel):
         # combos are updated together, along a leading combo-dimension; tensors that don't depend on the combo
         # broadcast.
         shifts, extra_vars = zip(*(
-            self.mixture.get_combo_offsets(combo, measures, like=input) for combo in effective_combos
+            self.mixture.get_combo_offsets(combo, measures, like=input, multipliers=offset_multipliers)
+            for combo in effective_combos
         ))
-        shift = torch.stack(shifts).unsqueeze(1)  # (num_effective, 1, num_measures)
+        # (num_effective, 1, num_measures); or with adaptive offsets, (num_effective, num_groups, num_measures):
+        shift = torch.stack(torch.broadcast_tensors(*shifts))
+        if shift.ndim == 2:
+            shift = shift.unsqueeze(1)
         extra_cov = torch.diag_embed(torch.stack(extra_vars)).unsqueeze(1)  # (num_effective, 1, M, M)
         measured_cov = cov @ measure_mat.transpose(-1, -2)
         system_cov = measure_mat @ measured_cov + measure_cov + extra_cov  # (num_effective, G, M, M)

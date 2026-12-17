@@ -73,16 +73,18 @@ class Predictions:
         :param mc_white_noise: Required if the measurement-model is nonlinear.
         :param mixture: The model's :class:`.MixtureModel`, if any.
         """
-        self.state_means, self.state_covs, self.combo_probs, self.scaling_states = _unpack_states(states)
+        (self.state_means, self.state_covs, self.combo_probs, self.scaling_states,
+         self.offset_states) = _unpack_states(states)
         self.measure_covs = _maybe_stack(measure_covs, 1)
 
         self.measurement_model = measurement_model
         self.measurement_model_flat = self.measurement_model.flattened()
 
         self.update_means = self.update_covs = self.update_combo_probs = self.update_scaling_states = None
+        self.update_offset_states = None
         if updates is not None:
             (self.update_means, self.update_covs, self.update_combo_probs,
-             self.update_scaling_states) = _unpack_states(updates)
+             self.update_scaling_states, self.update_offset_states) = _unpack_states(updates)
 
         if mc_white_noise is None and self.measurement_model.is_nonlinear:
             raise ValueError(
@@ -313,10 +315,10 @@ class Predictions:
             for regime in self._regimes(measure):
                 var_multi = var_multis[measure][regime.id]
                 if var_multi is None:  # (bias_adjust=0)
-                    regime_means.append(transform.inverse(measured_mean[:, midx] + regime.offset))
+                    regime_means.append(transform.inverse(measured_mean[:, midx] + self._regime_offset(regime)))
                 else:
                     regime_means.append(transform.inverse_mean(
-                        mmean_samples[..., midx] + regime.offset,
+                        mmean_samples[..., midx] + self._regime_offset(regime),
                         (noise_var + regime.extra_var) * var_multi,
                         adjust_bias=False,
                         regime=regime.id,
@@ -431,6 +433,9 @@ class Predictions:
         if self.combo_probs is not None:
             combo_probs_flat = self.combo_probs.reshape(-1, self.combo_probs.shape[-1])
             out['combo_log_prior'] = combo_probs_flat[group_idx].clamp_min(1e-30).log()
+        multipliers = self._offset_multipliers_flat()
+        if multipliers is not None:
+            out['offset_multipliers'] = multipliers[group_idx]
         return out
 
     def _log_prob(self,
@@ -440,6 +445,7 @@ class Predictions:
                   measure_cov: torch.Tensor,
                   measurement_model: 'MeasurementModel',
                   combo_log_prior: Optional[torch.Tensor] = None,
+                  offset_multipliers: Optional[torch.Tensor] = None,
                   **kwargs) -> torch.Tensor:
         if kwargs:
             raise TypeError(f"`_log_prob()` does not accept additional keyword arguments, got {set(kwargs)}")
@@ -471,7 +477,9 @@ class Predictions:
         terms = [
             log_prior + _log_lik(resid - shift, ll_cov + torch.diag(extra_var), monte_carlo=monte_carlo)
             for shift, extra_var, log_prior
-            in self._effective_combo_terms(measurement_model.measures, log_prior=combo_log_prior, like=obs)
+            in self._effective_combo_terms(
+                measurement_model.measures, log_prior=combo_log_prior, like=obs, multipliers=offset_multipliers
+            )
         ]
         return torch.logsumexp(torch.stack(terms, -1), -1)
 
@@ -939,9 +947,15 @@ class Predictions:
                     regime = (uniforms[:, midx, None, None] > cdf).sum(-1)  # (num_samples, num_rows)
                     # each draw then gets its regime's offset (added to the mean) and extra variance (added to the
                     # noise's):
-                    offsets = torch.stack([r.offset.to(**to) for r in regimes])  # (num_regimes,)
+                    # (num_regimes,); or with adaptive offsets, (num_rows, num_regimes):
+                    offsets = [self._regime_offset(r).to(**to) for r in regimes]
+                    offsets = torch.stack(torch.broadcast_tensors(*offsets), -1)
                     extras = torch.stack([r.extra_var.to(**to) for r in regimes])
-                    this_measure_samples = this_measure_samples + offsets[regime]
+                    if offsets.ndim == 1:
+                        this_measure_samples = this_measure_samples + offsets[regime]
+                    else:
+                        rows = torch.arange(offsets.shape[0], device=offsets.device)
+                        this_measure_samples = this_measure_samples + offsets[rows, regime]
                     noise_var = noise_var + extras[regime]
                 this_measure_samples = this_measure_samples + noise_var.sqrt() * noise[:, midx, None]
 
@@ -1244,7 +1258,7 @@ class Predictions:
             # each draw's deviation from its regime's center, scaled:
             noise_scales = noise_scale_table[combo_idx]  # (num_samples, num_rows, num_measures)
             shift, _ = self._get_mixture_offsets(measures, like=means)
-            centers = self._measured_moments_flat()[0] + shift[combo_idx]
+            centers = self._measured_moments_flat()[0] + _index_combo_shift(shift, combo_idx)
             means = centers + noise_scales * (means - centers)
             if observations is not None:
                 observations = centers + noise_scales * (observations - centers)
@@ -1277,19 +1291,24 @@ class Predictions:
         :param like: A tensor whose dtype/device to use.
         :return: Two ``(num_combos, len(measures))`` tensors: for each combo, the offset to each measure's
          measured-mean, and the variance to add to its measurement-noise (zero for measures in the standard regime).
+         With adaptive offsets, the first is per row instead: ``(num_combos, num_rows, len(measures))`` (see
+         ``_index_combo_shift``).
         """
         measures = list(measures)
+        multipliers = self._offset_multipliers_flat()
         offsets = (
             self.mixture.get_combo_offsets(
                 components=tuple(r.qualified_id for r in combo if not r.is_standard and r.measure in measures),
                 measures=measures,
                 like=like,
+                multipliers=multipliers,
             )
             for combo in self.mixture.core_combos
         )
         shift, extra_var = zip(*offsets)
+        shift = torch.stack(torch.broadcast_tensors(*shift))
         # (the class doesn't affect a combo's offsets)
-        return tuple(self.mixture.repeat_per_class(torch.stack(x)) for x in (shift, extra_var))
+        return self.mixture.repeat_per_class(shift), self.mixture.repeat_per_class(torch.stack(extra_var))
 
     def _regime_noise_scale_table(self, regime_noise_scale: Mapping[str, float]) -> torch.Tensor:
         """
@@ -1399,7 +1418,8 @@ class Predictions:
         else:
             combo_idx = torch.multinomial(combo_probs, num_samples, replacement=True, generator=generator).T
         extra = extra_var[combo_idx]  # (num_samples, num_rows, num_measures)
-        return means + shift[combo_idx], extra if extra_vars is None else extra_vars + extra, combo_idx
+        means = means + _index_combo_shift(shift, combo_idx)
+        return means, extra if extra_vars is None else extra_vars + extra, combo_idx
 
     def _sample_observations(self,
                              means: torch.Tensor,
@@ -1502,7 +1522,7 @@ class Predictions:
         return MixtureOfNormals(
             labels=[r.id for r in regimes],
             probs=self._measure_regime_probs(measure),
-            means=torch.stack([standard_mean + r.offset for r in regimes], -1),
+            means=torch.stack([standard_mean + self._regime_offset(r, like=standard_mean) for r in regimes], -1),
             vars=torch.stack([standard_var + r.extra_var for r in regimes], -1),
         )
 
@@ -1555,6 +1575,28 @@ class Predictions:
             return [StandardRegime(measure)]
         return self.mixture.get_regimes(measure)
 
+    def _offset_multipliers_flat(self) -> Optional[torch.Tensor]:
+        """
+        For mixture components with an ``adaptive_offset``: the ``(num_rows, num_adaptive_components)`` multipliers on
+        their offsets, one row per group and timestep (flattened like ``state_means_flat``). None without them.
+        """
+        if self.offset_states is None:
+            return None
+        flat = {k: v.reshape(-1, v.shape[-1]) for k, v in self.offset_states.items()}
+        return self.mixture.get_offset_multipliers(flat)
+
+    def _regime_offset(self, regime, like: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """
+        A regime's offset to the measured-mean: its scalar ``offset``; or, for a component with an
+        ``adaptive_offset``, a ``(num_rows,)`` tensor (reshaped like ``like``, if given, e.g. ``(num_groups,
+        num_timesteps)``).
+        """
+        if self.offset_states is None or regime.qualified_id not in self.mixture._adaptive_idx:
+            return regime.offset
+        idx = self.mixture._adaptive_idx[regime.qualified_id]
+        offset = regime.offset * self._offset_multipliers_flat()[:, idx]
+        return offset if like is None else offset.view(like.shape)
+
     def _measure_regime_probs(self, measure: str) -> torch.Tensor:
         """
         :return: A ``(num_groups, num_timesteps, num_regimes)`` tensor with the probability of each of ``measure``'s
@@ -1581,20 +1623,24 @@ class Predictions:
     def _effective_combo_terms(self,
                                measures: Sequence[str],
                                like: torch.Tensor,
-                               log_prior: torch.Tensor) -> Iterator[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+                               log_prior: torch.Tensor,
+                               multipliers: Optional[torch.Tensor] = None
+                               ) -> Iterator[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
         """
         For the mixture's marginal log-likelihood, ``logsumexp_c(log_prior_c + log_lik_c)``: the regime-combos that
         are distinguishable given ``measures`` (see ``MixtureModel.get_effective_combos``).
 
         :param like: A ``(batch, ...)`` tensor, for the number of rows, dtype and device.
         :param log_prior: A ``(batch, num_combos)`` tensor of log prior combo-probabilities.
+        :param multipliers: For adaptive offsets, the ``(batch, num_adaptive_components)`` multipliers; the offsets
+         are then ``(batch, len(measures))``.
         :return: For each effective combo, two ``(len(measures),)`` tensors -- the offset to each measure's
          measured-mean and the variance to add to its measurement-noise -- and the ``(batch,)`` log prior probability
          (pooled over the combos that are indistinguishable given ``measures``).
         """
         effective_combos, mapping = self.mixture.get_effective_combos(measures)
         for idx, combo in enumerate(effective_combos):
-            shift, extra_var = self.mixture.get_combo_offsets(combo, measures, like=like)
+            shift, extra_var = self.mixture.get_combo_offsets(combo, measures, like=like, multipliers=multipliers)
             # `mapping` gives each combo's effective combo, so `mapping == idx` selects the combos that the effective
             # combo at `idx` stands for. given the observed measures, these combos are mutually exclusive, so the prior
             # for this effective combo is the sum of these combos' priors. for example, if only measure1 is observed,
@@ -1633,6 +1679,7 @@ class Predictions:
                 preds.state_covs.squeeze(1),
                 combo_probs=_index_states(preds.combo_probs, single_time),
                 scaling=_index_states(preds.scaling_states, single_time),
+                offset_state=_index_states(preds.offset_states, single_time),
             )
         elif type_.startswith('update'):
             if preds.update_means is None:
@@ -1642,6 +1689,7 @@ class Predictions:
                 preds.update_covs.squeeze(1),
                 combo_probs=_index_states(preds.update_combo_probs, single_time),
                 scaling=_index_states(preds.update_scaling_states, single_time),
+                offset_state=_index_states(preds.update_offset_states, single_time),
             )
         else:
             raise ValueError("Unrecognized `type_`, expected 'prediction' or 'update'.")
@@ -1706,6 +1754,7 @@ class Predictions:
                 self.state_covs[item],
                 combo_probs=_index_states(self.combo_probs, item),
                 scaling=_index_states(self.scaling_states, item),
+                offset_state=_index_states(self.offset_states, item),
             ),
             'measure_covs': self.measure_covs[item],
             # indexing only can impact group/time (ensured by measurementModel.subset), so no impact:
@@ -1718,6 +1767,7 @@ class Predictions:
                 self.update_covs[item],
                 combo_probs=_index_states(self.update_combo_probs, item),
                 scaling=_index_states(self.update_scaling_states, item),
+                offset_state=_index_states(self.update_offset_states, item),
             )
 
         return kwargs
@@ -2253,25 +2303,42 @@ def _quantile_interval(x: torch.Tensor, alpha: float) -> tuple[torch.Tensor, tor
     return lower, upper
 
 
-def _unpack_states(states) -> tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[dict]]:
+def _unpack_states(states) -> tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[dict], Optional[dict]]:
     """
-    :return: Stacked (num_groups, num_timesteps, ...) means, covs, combo-probs (or None), and adaptive-scaling states
-     (a dict of tensors, or None).
+    :return: Stacked (num_groups, num_timesteps, ...) means, covs, combo-probs (or None), adaptive-scaling states
+     (a dict of tensors, or None), and adaptive-offset states (likewise).
     """
     from .state import StateTuple
 
     if isinstance(states, StateTuple):  # already stacked
-        return states.mean, states.cov, states.combo_probs, states.scaling
+        return states.mean, states.cov, states.combo_probs, states.scaling, states.offset_state
     if len(states) and all(isinstance(s, StateTuple) for s in states):
-        combo_probs = scaling = None
+        combo_probs = scaling = offset_state = None
         if states[0].combo_probs is not None:
             combo_probs = torch.stack([s.combo_probs for s in states], 1)
         if states[0].scaling is not None:
             scaling = {k: torch.stack([s.scaling[k] for s in states], 1) for k in states[0].scaling}
+        if states[0].offset_state is not None:
+            offset_state = {k: torch.stack([s.offset_state[k] for s in states], 1) for k in states[0].offset_state}
         means, covs = (torch.stack(x, 1) for x in zip(*states))  # (a StateTuple iterates as (mean, cov))
-        return means, covs, combo_probs, scaling
+        return means, covs, combo_probs, scaling, offset_state
     means, covs = states
-    return _maybe_stack(means, 1), _maybe_stack(covs, 1), None, None
+    return _maybe_stack(means, 1), _maybe_stack(covs, 1), None, None, None
+
+
+def _index_combo_shift(shift: torch.Tensor, combo_idx: torch.Tensor) -> torch.Tensor:
+    """
+    Each sample's offsets, given the drawn combos: ``shift[combo_idx]``, where ``shift`` is from
+    ``Predictions._get_mixture_offsets`` -- ``(num_combos, num_measures)``, or per row with adaptive offsets,
+    ``(num_combos, num_rows, num_measures)``.
+
+    :param combo_idx: A ``(num_samples, num_rows)`` tensor of combo indices.
+    :return: A ``(num_samples, num_rows, num_measures)`` tensor.
+    """
+    if shift.ndim == 2:
+        return shift[combo_idx]
+    rows = torch.arange(shift.shape[1], device=shift.device)
+    return shift[combo_idx, rows]
 
 
 def _index_states(x: Union[torch.Tensor, dict, None], item: tuple) -> Union[torch.Tensor, dict, None]:

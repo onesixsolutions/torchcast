@@ -610,6 +610,7 @@ class BinomialPredictions(Predictions):
                   measurement_model: 'MeasurementModel',
                   num_obs: Optional[torch.Tensor] = None,
                   combo_log_prior: Optional[torch.Tensor] = None,
+                  offset_multipliers: Optional[torch.Tensor] = None,
                   **kwargs) -> torch.Tensor:
         if kwargs:
             raise TypeError(f"`_log_prob()` does not accept additional keyword arguments, got {set(kwargs)}")
@@ -630,6 +631,7 @@ class BinomialPredictions(Predictions):
                 measure_cov=measure_cov[mask2d],
                 measurement_model=measurement_model.subset(measures=gaussian_measures),
                 combo_log_prior=combo_log_prior,
+                offset_multipliers=offset_multipliers,
             )
         else:
             gaussian_lp = 0

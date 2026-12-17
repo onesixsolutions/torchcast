@@ -4,8 +4,8 @@ Mixture Components
 *Experimental.*
 
 .. automodule:: torchcast.mixture
-   :members: MixtureModel, MixtureComponent, StandardRegime, LatentClass, RegimeTransition, StaticTransition,
-      StickyTransition
+   :members: MixtureModel, MixtureComponent, AdaptiveOffset, StandardRegime, LatentClass, RegimeTransition,
+      StaticTransition, StickyTransition
    :member-order: bysource
    :show-inheritance:
 

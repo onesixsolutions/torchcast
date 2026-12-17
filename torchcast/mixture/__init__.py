@@ -19,8 +19,13 @@ base-rates for each component -- a discrete random effect on the base-rates, e.g
 often than others. The table of combos is then repeated once per class. Classes share the transition (it applies within
 each class), and a group never changes class, so its posterior over classes accumulates evidence over all of its
 timesteps, and carries over into forecasts.
+
+Optionally, a component's offset can adapt to each group (``MixtureComponent(..., adaptive_offset=True)``; see
+:class:`AdaptiveOffset`): each group's offset is a positive multiple of the component's, learned from the group's own
+history as the filter runs.
 """
 from .regime_transition import RegimeTransition, StaticTransition, StickyTransition
+from .adaptive_offset import AdaptiveOffset
 from .component import MixtureComponent, StandardRegime, STANDARD_REGIME_ID
 from .latent_class import LatentClass
 from .model import MixtureModel
