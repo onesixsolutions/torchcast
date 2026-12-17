@@ -51,7 +51,7 @@ class DesignModel:
     @cached_property
     def process2slice(self) -> dict[str, slice]:
         """
-        Returns a mapping from process id to the slice of the state vector that contains its state elements.
+        Maps each process id to the slice of the state vector that holds its state elements.
         """
         return process2slice(self.processes)
 

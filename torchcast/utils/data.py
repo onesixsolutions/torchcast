@@ -20,13 +20,14 @@ if TYPE_CHECKING:
 
 class TimeSeriesDataset(TensorDataset):
     """
-    :class:`.TimeSeriesDataset` includes additional information about each of the Tensors' dimensions: the name for
-    each group in the first dimension, the start (date)time (and optionally datetime-unit) for the second dimension,
-    and the name of the measures for the third dimension.
+    A batch of time-series as ``(num_groups, num_timesteps, num_measures)`` tensors, together with what each
+    dimension means. Usually you'd create one with :func:`TimeSeriesDataset.from_dataframe`.
 
-    Note that unlike :class:`torch.utils.data.TensorDataset`, indexing a :class:`.TimeSeriesDataset` returns another
-    :class:`.TimeSeriesDataset`, not a tuple of tensors. So when using :class:`.TimeSeriesDataset`, use
-    :class:`.TimeSeriesDataLoader`.
+    Along with the tensors, it keeps the name of each group (the first dimension), each group's start time and the
+    time-unit (the second dimension), and the names of the measures (the third dimension). Unlike
+    :class:`torch.utils.data.TensorDataset`, indexing a :class:`.TimeSeriesDataset` returns another
+    :class:`.TimeSeriesDataset`, not a tuple of tensors. So to iterate over batches, use :class:`.TimeSeriesDataLoader`
+    rather than a plain ``DataLoader``.
     """
     _repr_attrs = ('sizes', 'measures')
 
@@ -100,13 +101,14 @@ class TimeSeriesDataset(TensorDataset):
                     dataset: Optional['TimeSeriesDataset'] = None,
                     which: Sequence[int] = (1,)) -> 'TimeSeriesDataset':
         """
-        Take a TimeSeriesDataset and standardize its tensors. If no dataset is passed, a copy of this one is returned;
-        if a dataset *is* passed, the mean/std from this dataset is used (and again, a copy of the input is returned).
+        Standardizes tensors (subtracting the mean and dividing by the std-dev), using this dataset's mean and
+        std-dev. To avoid leakage, you can standardize a validation set with the training set's statistics, as in the
+        example below.
 
-        :param dataset: A TimeSeriesDataset whose tensors will be standardized (centered and scaled by mean).
-        :param which: Which tensors to standardize (ints with 0-indexing). Defaults to (1,) (i.e. just the 2nd tensor).
-        :return: If no dataset was passed a copy of this dataset with standardized tensors. If a dataset was passed a
-         copy of that, standardized using the mean/std of *this* dataset.
+        :param dataset: The dataset to standardize. By default, this one. Either way, it returns a standardized copy.
+        :param which: Which tensors to standardize, by (0-based) position. Defaults to ``(1,)``, the second tensor
+         (e.g. the predictors, after :func:`split_measures`).
+        :return: A standardized copy of ``dataset``.
 
         >>> ds_train, ds_val = ds.train_val_split()
         >>> ds_train_std = ds_train.standardize()
@@ -153,13 +155,15 @@ class TimeSeriesDataset(TensorDataset):
                         dt: Union[np.datetime64, dict] = None,
                         quiet: bool = False) -> Tuple['TimeSeriesDataset', 'TimeSeriesDataset']:
         """
-        :param train_frac: The proportion of the data to keep for training. This is calculated on a per-group basis, by
-         taking the last observation for each group (i.e., the last observation that a non-nan value on any measure). If
-         neither `train_frac` nor `dt` are passed, ``train_frac=.75`` is used.
-        :param dt: A datetime to use in dividing train/validation (first datetime for validation), or a dictionary of
-         group-names : date-times.
-        :param quiet: If True, will not emit a warning for groups having only `nan` after `dt`
-        :return: Two ``TimeSeriesDatasets``, one with data before the split, the other with >= the split.
+        Splits the dataset in time, into a training set and a validation set. Pass either ``train_frac`` or ``dt``.
+
+        :param train_frac: The proportion of each group's timesteps to keep for training, counted up to the group's
+         last observation (its last timestep with a non-nan value on any measure). If neither ``train_frac`` nor
+         ``dt`` is passed, it's .75.
+        :param dt: The time to split at, which is the first time in the validation set. Pass a single time, or a
+         dictionary of ``{group_name: time}``.
+        :param quiet: If True, don't warn about groups that only have nans after the split.
+        :return: Two ``TimeSeriesDataset`` objects, with the data before the split and from the split onwards.
         """
         if args:
             raise TypeError(
@@ -215,11 +219,12 @@ class TimeSeriesDataset(TensorDataset):
                              n_timesteps: Optional[int] = None,
                              quiet: bool = False) -> 'TimeSeriesDataset':
         """
-        Subset a :class:`.TimeSeriesDataset` so that some/all of the groups have later start times.
+        Drops each group's data before a new start time.
 
-        :param start_times: An array/list of new datetimes, or a single datetime that will be used for all groups.
-        :param n_timesteps: The number of timesteps in the output (nan-padded).
-        :param quiet: If True, will not emit a warning for groups having only `nan` after the start-time.
+        :param start_times: The new start time for each group, or a single time for all groups.
+        :param n_timesteps: The number of timesteps in the output. Groups are truncated or nan-padded to this. By
+         default, it's whatever the longest group needs.
+        :param quiet: If True, don't warn about groups that only have nans after their new start time.
         :return: A new :class:`.TimeSeriesDataset`.
         """
         if isinstance(start_times, (datetime.datetime, np.datetime64)):
@@ -270,17 +275,17 @@ class TimeSeriesDataset(TensorDataset):
 
     def get_groups(self, groups: Sequence[Any]) -> 'TimeSeriesDataset':
         """
-        Get the subset of the batch corresponding to groups. Note that the ordering in the output will match the
-        original ordering (not that of `group`), and that duplicates will be dropped.
+        Returns the subset of the dataset for the given groups. The output keeps this dataset's order of groups
+        (not the order of ``groups``), and includes each group once.
         """
         return self[np.isin(self.group_names, groups)]
 
     def split_measures(self, *measure_groups) -> 'TimeSeriesDataset':
         """
-        Take a dataset and split it into a dataset with multiple tensors.
+        Splits the measures into separate tensors, e.g. the time-series' values and the predictors.
 
-        :param measure_groups: Each argument should be a list of measure-names.
-        :return: A :class:`.TimeSeriesDataset`, now with multiple tensors for the measure-groups.
+        :param measure_groups: Lists of measure-names, one per tensor in the output.
+        :return: A :class:`.TimeSeriesDataset` with one tensor for each of ``measure_groups``.
         """
         concat_tensors = torch.cat(self.tensors, dim=2)
 
@@ -389,24 +394,26 @@ class TimeSeriesDataset(TensorDataset):
                        device: Optional[torch.device] = None,
                        transform: Union['Transform', dict[str, 'Transform'], None] = None) -> 'TimeSeriesDataset':
         """
-        :param dataframe: A pandas ``DataFrame``
-        :param group_colname: Name for the group-column name.
-        :param time_colname: Name for the time-column name.
-        :param dt_unit: A numpy.timedelta64 (or string that will be converted to one) that indicates the time-units
-         used -- i.e., how far we advance with every timestep. Can be `None` if the data are in arbitrary (non-datetime)
-         units.
-        :param measure_colnames: A list of names of columns that include the actual time-series data in the dataframe.
-         Optional if `X_colnames` and `y_colnames` are passed.
-        :param X_colnames: In many settings we have a set of columns corresponding to predictors and a set of columns
-         corresponding to the actual time-series data. The former should be passed as `X_colnames` and the latter as
-         `y_colnames`.
-        :param y_colnames: See above.
-        :param pad_X: When stacking time-serieses of unequal length, we left-align them and so get trailing missings.
-         Setting ``pad_X`` allows you to select the padding value for these. Default 0-padding.
-        :param transform: For measures to be transformed before modeling (e.g. log), a :class:`.Transform`: either a
-         single ``Transform`` for all of the time-series' measures (``y_colnames``, or all ``measure_colnames``; not
-         ``X_colnames``), or a dictionary of ``{measure: Transform}``. The same argument as for
-         :func:`Predictions.to_dataframe`, which maps predictions (and actuals) back to the original scale.
+        Creates a dataset from a long-format dataframe. Each group's series starts at its first time, and the times
+        in between are filled in, so missing rows become nans.
+
+        :param dataframe: A pandas ``DataFrame`` with one row per group and time.
+        :param group_colname: The name of the column with the group (i.e. which time-series each row belongs to).
+        :param time_colname: The name of the column with the time.
+        :param dt_unit: How far we advance with each timestep, as a ``numpy.timedelta64`` or a string that's converted
+         to one (e.g. ``'D'``). Pass None if the times are integers rather than datetimes.
+        :param measure_colnames: The names of the columns with the time-series' values. Pass either these, or
+         ``y_colnames`` and ``X_colnames``.
+        :param X_colnames: The names of the columns with predictors. With these, the output has two tensors: the
+         time-series' values (``y_colnames``) and the predictors.
+        :param y_colnames: The names of the columns with the time-series' values, when you also pass ``X_colnames``.
+        :param pad_X: How to fill in the predictors after a series ends. Series of unequal length are left-aligned,
+         so shorter ones are padded at the end. The default, ``'ffill'``, carries each series' last predictors
+         forward. A number pads with that value, and None leaves them missing (nan).
+        :param transform: Transforms measures before modeling, e.g. a :class:`.LogTransform`. Pass a single
+         :class:`.Transform` for all of the time-series' measures (``y_colnames``, or all of ``measure_colnames``; never
+         ``X_colnames``), or a dictionary of ``{measure: Transform}``. Pass the same argument to
+         :func:`Predictions.to_dataframe`, to map the predictions and actuals back to the original scale.
         :return: A :class:`TimeSeriesDataset`.
         """
 
@@ -505,7 +512,7 @@ class TimeSeriesDataset(TensorDataset):
 
     def with_new_tensors(self, *tensors: Tensor) -> 'TimeSeriesDataset':
         """
-        Create a new Batch with a different Tensor, but all other attributes the same.
+        Returns a copy of this dataset with different tensors, but the same groups, times and measures.
         """
         return type(self)(
             *tensors,
@@ -518,11 +525,11 @@ class TimeSeriesDataset(TensorDataset):
     # Util/Private ------------------------
     def times(self, which: Optional[int] = None) -> np.ndarray:
         """
-        A 2D array of datetimes (or integers if dt_unit is None) for this dataset.
+        Returns the time of each group and timestep, as a ``(num_groups, num_timesteps)`` array. The times are
+        datetimes, or integers if ``dt_unit`` is None.
 
-        :param which: If this dataset has multiple tensors of different number of timesteps, which should be used for
-         constructing the `times` array? Defaults to the one with the most timesteps.
-        :return: A 2D numpy array of datetimes (or integers if dt_unit is None).
+        :param which: For a dataset whose tensors have different numbers of timesteps, which tensor's timesteps to
+         use. Defaults to the one with the most.
         """
         return self.get_dataset_times(
             start_times=self.start_times,
@@ -549,10 +556,9 @@ class TimeSeriesDataset(TensorDataset):
     @torch.no_grad()
     def get_durations(self, which: int = 0) -> np.ndarray:
         """
-        Get an array (algined with self.group_names) with the number of 'duration' for each group, defined as the
-        number of timesteps until the last measurement (i.e. the last timestep after which all measures are `nan`).
-
-        Since TimeSeriesDatasets are padded, this can be a helpful way to get the length of each time-series.
+        Returns the length of each group's series, in the order of ``group_names``. Since the tensors are padded,
+        this is how many timesteps each group has up to and including its last observation (its last timestep with a
+        non-nan value on any measure).
         """
         any_measured_bool = ~torch.isnan(self.tensors[which]).all(2).cpu()
         last_measured_idx = np.array(
@@ -564,11 +570,10 @@ class TimeSeriesDataset(TensorDataset):
     @torch.no_grad()
     def trimmed(self, using: int = 0) -> 'TimeSeriesDataset':
         """
-        Return a new TimeSeriesDataset with unneeded padding removed. This is useful if we've subset a dataset and the
-        remaining time-serieses are all shorter than the previous longest time-series' length.
+        Returns a copy with the padding that no group needs removed. This is useful after subsetting a dataset,
+        when the remaining series are all shorter than the longest one was.
 
-        For example, this method combined with ``get_durations()`` can be helpful for splitting a single dataset with
-        time-series of heterogeneous lengths into multiple datasets:
+        For example, with ``get_durations()`` you can split a dataset into long and short series:
 
         >>> ds_all = TimeSeriesDataset(x, group_names=group_names, start_times=start_dts)
         >>> durations = ds_all.get_durations()
@@ -583,8 +588,9 @@ class TimeSeriesDataset(TensorDataset):
 
 class TimeSeriesDataLoader(DataLoader):
     """
-    A ``DataLoader`` that  produces ``TimeSeriesDataset``s. Generally should be created with the ``from_dataframe()``
-    classmethod.
+    A data-loader that yields batches of groups as :class:`.TimeSeriesDataset` objects, for data too large to fit in
+    one. Usually you'd
+    create one with :func:`TimeSeriesDataLoader.from_dataframe`.
     """
 
     def __init__(self,
@@ -658,27 +664,30 @@ class TimeSeriesDataLoader(DataLoader):
                        transform: Union['Transform', dict[str, 'Transform'], None] = None,
                        **kwargs) -> 'TimeSeriesDataLoader':
         """
-        :param dataframe: A pandas ``DataFrame``
-        :param group_colname: Name for the group-column name.
-        :param time_colname: Name for the time-column name.
-        :param dt_unit: A numpy.timedelta64 (or string that will be converted to one) that indicates the time-units
-         used -- i.e., how far we advance with every timestep. Can be `None` if the data are in arbitrary (non-datetime)
-         units.
-        :param measure_colnames: A list of names of columns that include the actual time-series data in the dataframe.
-         Optional if `X_colnames` and `y_colnames` are passed.
-        :param X_colnames: Column-names for predictors; or a function that takes the original dataframe and returns a
-         dataframe with the same number of rows which contains predictors (and only predictors). The latter option is
-         useful so that memory-heavy transforms can be applied just as the batch is yielded, instead of to the whole
-         dataset.
-        :param y_colnames: Alias for ``measure_colnames``; preferred if ``X_colnames`` is used.
-        :param pad_X: When stacking time-serieses of unequal length, we left-align them and so get trailing missings.
-         Setting ``pad_X`` allows you to select the padding value for these. Default 0-padding.
+        Creates a data-loader from a long-format dataframe. Each batch is built from its groups' rows, as in
+        :func:`TimeSeriesDataset.from_dataframe`.
+
+        :param dataframe: A pandas ``DataFrame`` with one row per group and time.
+        :param group_colname: The name of the column with the group (i.e. which time-series each row belongs to).
+        :param time_colname: The name of the column with the time.
+        :param dt_unit: How far we advance with each timestep, as a ``numpy.timedelta64`` or a string that's converted
+         to one (e.g. ``'D'``). Pass None if the times are integers rather than datetimes.
+        :param measure_colnames: The names of the columns with the time-series' values. Pass either these, or
+         ``y_colnames`` and ``X_colnames``.
+        :param X_colnames: The names of the columns with predictors. Or, a function that takes a batch's dataframe
+         and returns a dataframe of predictors, with the same index. A function lets you build memory-heavy
+         predictors one batch at a time, rather than for the whole dataset.
+        :param y_colnames: The names of the columns with the time-series' values, when you also pass ``X_colnames``.
+        :param pad_X: How to fill in the predictors after a series ends. Series of unequal length are left-aligned,
+         so shorter ones are padded at the end. The default, ``'ffill'``, carries each series' last predictors
+         forward. A number pads with that value, and None leaves them missing (nan).
         :param dtype: The dtype for returned tensors.
-        :param device: The device for returned tensors. Note that if you are working with a GPU, it may be more
-         efficient to leave this parameter as-is, then send each batch to the GPU within your training loop.
-        :param transform: For measures to be transformed before modeling (e.g. log): see
-         :func:`TimeSeriesDataset.from_dataframe`. Applied once, to the whole dataframe (not per batch).
-        :return: An iterable that yields :class:`TimeSeriesDataset`.
+        :param device: The device for returned tensors. With a GPU, it may be more efficient to leave this as-is, and
+         send each batch to the GPU in your training loop.
+        :param transform: Transforms measures before modeling: see :func:`TimeSeriesDataset.from_dataframe`. It's
+         applied once, to the whole dataframe, not per batch.
+        :param kwargs: Other arguments passed to ``torch.utils.data.DataLoader``, e.g. ``batch_size``.
+        :return: An iterable that yields :class:`TimeSeriesDataset` objects.
         """
         if transform is not None:
             dataframe = _apply_transforms(dataframe, transform, measures=list(measure_colnames or y_colnames))
@@ -701,7 +710,7 @@ class TimeSeriesDataLoader(DataLoader):
 
 class _DataFrameGroupByDataset(Dataset):
     """
-    Util class for ``TimeSeriesDataLoader``.
+    A dataset of each group's rows of a dataframe, for ``TimeSeriesDataLoader`` to collate into batches.
     """
 
     def __init__(self,
@@ -734,17 +743,17 @@ def complete_times(data: 'DataFrame',
                    dt_unit: Optional[str] = None,
                    max_dt_colname: Optional[str] = None):
     """
-    Given a dataframe time-serieses, convert implicit missings within each time-series to explicit missings.
+    Adds a row for each missing time within each group's series, so that implicit missing values become explicit
+    (nan). Each group's first and last times stay the same.
 
-    :param data: A pandas dataframe.
+    :param data: A pandas dataframe with time-series in long format.
     :param group_colnames: The column name(s) for the groups.
-    :param time_colname: The column name for the times. Will attempt to guess based on common labels.
-    :param dt_unit: Passed to ``pandas.date_range``. If not passed, will attempt to guess based on the minimum
-     difference between times.
-    :param max_dt_colname: Optional, a column-name that indicates the maximum time for each group. If not supplied, the
-     actual maximum time for each group will be used.
-    :return: A dataframe where implicit missings are converted to explicit missings, but the min/max time for each
-     group is preserved.
+    :param time_colname: The column name for the times. If not given, we guess it from common names.
+    :param dt_unit: The time between rows, passed to ``pandas.date_range``. If not given, we guess it from the
+     smallest difference between times.
+    :param max_dt_colname: Optionally, a column with each group's last time, to use instead of its actual last time
+     (e.g. to extend series that ended early).
+    :return: The dataframe with the missing rows added.
     """
     import pandas as pd
 
@@ -797,8 +806,8 @@ def _apply_transforms(dataframe: 'DataFrame',
                       transform: Union['Transform', dict[str, 'Transform']],
                       measures: Sequence[str]) -> 'DataFrame':
     """
-    Apply ``Transform.transform()`` to the columns of ``dataframe``: a single ``Transform`` to all of ``measures``, or a
-    ``{measure: Transform}`` dictionary (whose keys must be in ``measures``).
+    Applies ``Transform.transform()`` to the measures' columns of ``dataframe``. ``transform`` is either a single
+    ``Transform`` for all of ``measures``, or a ``{measure: Transform}`` dictionary whose keys must be in ``measures``.
     """
     from torchcast.state_space.transforms import Transform
 

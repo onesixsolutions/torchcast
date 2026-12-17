@@ -13,25 +13,24 @@ def load_air_quality_data(dt_unit: str,
                           outage_corr: float = -.6,
                           outage_seed: int = 123) -> 'DataFrame':
     """
+    Loads the Beijing air-quality example dataset, with air pollutants and weather from 12 sites. It's downloaded
+    the first time, then cached.
 
-    This dataset comes from the
-    [UCI Machine Learning Data Repository](https://archive.ics.uci.edu/ml/datasets/Beijing+Multi-Site+Air-Quality+Data).
-     It includes data on air pollutants and weather from 12 sites.
+    The data come from the `UCI Machine Learning Repository
+    <https://archive.ics.uci.edu/ml/datasets/Beijing+Multi-Site+Air-Quality+Data>`_. Zhang, S., Guo, B., Dong, A.,
+    He, J., Xu, Z. and Chen, S.X. (2017) Cautionary Tales on Air-Quality Improvement in Beijing. Proceedings of the
+    Royal Society A, 473(2205), 20170457.
 
-     Daqing Chen, Sai Liang Sain, and Kun Guo, Data mining for the online retail industry: A case study of RFM model-
-     based customer segmentation using data mining, Journal of Database Marketing and Customer Strategy Management,
-     Vol. 19, No. 3, pp. 197â€“208, 2012 (Published online before print: 27 August 2012. doi: 10.1057/dbm.2012.17).
-
-    :param dt_unit: 'daily' or 'weekly'
-    :param outage_prob: To simulate sensor outages: the probability that each of the PM2.5 and PM10 sensors is down
-     (its value missing) at a given station and time. Outages come in runs (see ``outage_persistence``). Default 0 (no
-     outages).
-    :param outage_persistence: How persistent outages are, between 0 and 1: the autocorrelation of the latent AR(1)
-     process that, when it exceeds a threshold, puts a sensor down. Higher means longer outages.
-    :param outage_corr: The correlation of the two sensors' latent processes: negative values make it rarer for both
+    :param dt_unit: 'daily' or 'weekly'.
+    :param outage_prob: The probability that each of the PM2.5 and PM10 sensors is down at a given station and time,
+     to simulate sensor outages. Their values are then missing. Outages come in runs (see ``outage_persistence``).
+     Default 0 (no outages).
+    :param outage_persistence: How persistent outages are, between 0 and 1. A sensor is down when a latent AR(1)
+     process exceeds a threshold, and this is its autocorrelation. Higher values mean longer outages.
+    :param outage_corr: The correlation of the two sensors' latent processes. Negative values make it rarer for both
      to be down at once.
-    :param outage_seed: Seed for the outages.
-    :return: A dataframe
+    :param outage_seed: The random seed for the outages.
+    :return: A dataframe.
     """
     if dt_unit.lower().startswith('d'):
         dt_unit = 'daily'
@@ -78,9 +77,11 @@ def _add_sensor_outages(df: 'DataFrame',
                         group_col: str = 'station',
                         time_col: str = 'date') -> 'DataFrame':
     """
-    Sets ``cols`` to NaN during simulated outages: per group, a latent AR(1) process per column,
-    ``z_t = persistence * z_{t-1} + sqrt(1 - persistence^2) * eps_t`` with ``eps ~ N(0, [[1, corr], [corr, 1]])`` (so
-    each ``z`` is standard normal), and the column is missing where ``z`` exceeds its ``1 - prob`` quantile.
+    Sets ``cols`` to NaN during simulated outages, which come in runs and can be correlated between the columns.
+
+    Each group has a latent AR(1) process per column, ``z_t = persistence * z_{t-1} + sqrt(1 - persistence^2) * eps_t``,
+    with ``eps ~ N(0, [[1, corr], [corr, 1]])``. This keeps each ``z`` standard normal. A column is missing where its
+    ``z`` exceeds the ``1 - prob`` quantile.
     """
     from scipy import stats
 

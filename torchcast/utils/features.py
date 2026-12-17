@@ -12,14 +12,14 @@ def add_season_features(data: 'DataFrame',
                         period: Union[np.timedelta64, str],
                         time_colname: Optional[str] = None) -> 'DataFrame':
     """
-    Add season features to `data` by taking a date[time]-column and passing it through a fourier-transform.
+    Adds fourier-series features of a datetime column to ``data``, for use as predictors of seasonal patterns.
 
-    :param data: A dataframe with a date[time] column.
-    :param K: The degrees of freedom for the fourier transform. Higher K means more flexible seasons can be captured.
-    :param period: Either a np.timedelta64, or one of {'weekly','yearly','daily'}
-    :param time_colname: The name of the date[time] column. Default is to try and guess with the following (in order):
-     'datetime', 'date', 'timestamp', 'time'.
-    :return: A copy of the original dataframe, now with K*2 additional columns capturing the seasonal pattern.
+    :param data: A dataframe with a datetime column.
+    :param K: The number of sine/cosine pairs. Higher ``K`` can capture more flexible seasonal patterns.
+    :param period: The length of the seasonal cycle, as a ``np.timedelta64`` or one of 'weekly', 'yearly', 'daily'.
+    :param time_colname: The name of the datetime column. By default, we use the first of 'datetime', 'date',
+     'timestamp', 'time', 'dt' that's in ``data``.
+    :return: A copy of ``data`` with ``K * 2`` more columns. If they're already all there, it's returned as-is.
     """
     from pandas import concat
 
@@ -45,11 +45,13 @@ def fourier_model_mat(datetimes: Union[np.ndarray, 'Series'],
                       period: Union[np.timedelta64, str],
                       output_fmt: str = 'float64') -> np.ndarray:
     """
+    Computes fourier-series features of datetimes: ``K`` sine/cosine pairs for a seasonal cycle of length ``period``.
+
     :param datetimes: An array of datetimes.
-    :param K: The expansion integer.
-    :param period: Either a np.timedelta64, or one of {'weekly','yearly','daily'}
-    :param output_fmt: A numpy dtype, or 'dataframe' to output a dataframe.
-    :return: A numpy array (or dataframe) with the expanded fourier series.
+    :param K: The number of sine/cosine pairs.
+    :param period: The length of the seasonal cycle, as a ``np.timedelta64`` or one of 'weekly', 'yearly', 'daily'.
+    :param output_fmt: A numpy dtype, or 'dataframe' to get a dataframe with named columns.
+    :return: A ``(len(datetimes), K * 2)`` array, or a dataframe.
     """
     # parse period:
     name = 'fourier'

@@ -3,20 +3,18 @@ import torch
 
 class RegimeTransition(torch.nn.Module):
     """
-    Base-class for how combo-probabilities evolve over time. Subclasses implement :func:`initial` (the combo-prior
-    at the first timestep) and :func:`forward` (the combo-prior at the next timestep, given the combo-posterior at
-    the current timestep).
+    The base class for how the probability of each regime-combo evolves over time. Subclass it to write your own,
+    and pass it to :class:`MixtureModel` as ``transition``.
 
-    Both receive ``base_probs``, the long-run probability of each combo implied by the :class:`MixtureComponent`
-    base-rates: a ``(num_combos,)`` tensor (or, if any components have predictors, a ``(num_groups, num_combos)``
-    tensor, for the timestep that the combo-prior is for).
+    Subclasses implement :func:`initial`, the combo-prior at the first timestep, and :func:`forward`, the combo-prior
+    at the next timestep given the combo-posterior at the current one. Both receive ``base_probs``, the long-run
+    probability of each combo implied by the components' base-rates. It's a ``(num_combos,)`` tensor, or
+    ``(num_groups, num_combos)`` if any components have predictors (then it's for the timestep the prior is for).
 
-    With latent classes (``MixtureModel(classes=...)``), the transition only sees the combos *within* a class (so
-    ``num_combos`` is the number per class): the :class:`MixtureModel` applies it to each class separately -- to the
-    combo-probabilities given the class, with that class's base-rates (normalized within the class), as if each class
-    of each group were a separate group (``(num_groups * num_classes, num_combos)`` tensors) -- and scales the result
-    by the probability of the class. So groups never change class, and the classes share the transition's
-    parameters, differing only in their base-rates.
+    With latent classes (``MixtureModel(classes=...)``), a transition only sees the combos within one class, so
+    ``num_combos`` is the number per class. The :class:`MixtureModel` treats each class of each group as a separate
+    group, passing the combo-probabilities given the class and that class's base-rates. It then scales the result by
+    the probability of the class. So groups never change class, and the classes share the transition's parameters.
     """
 
     def __init__(self, num_combos: int):
@@ -25,6 +23,8 @@ class RegimeTransition(torch.nn.Module):
 
     def initial(self, base_probs: torch.Tensor, num_groups: int) -> torch.Tensor:
         """
+        Returns the combo-prior at the first timestep. By default, that's ``base_probs``.
+
         :param base_probs: A ``(num_combos,)`` or ``(num_groups, num_combos)`` tensor.
         :param num_groups: The number of groups.
         :return: A ``(num_groups, num_combos)`` tensor of combo-probabilities.
@@ -33,6 +33,8 @@ class RegimeTransition(torch.nn.Module):
 
     def forward(self, posterior: torch.Tensor, base_probs: torch.Tensor) -> torch.Tensor:
         """
+        Returns the combo-prior at the next timestep, given the combo-posterior at the current one.
+
         :param posterior: A ``(num_groups, num_combos)`` tensor of combo-probabilities at the current timestep.
         :param base_probs: A ``(num_combos,)`` or ``(num_groups, num_combos)`` tensor, for the next timestep.
         :return: A ``(num_groups, num_combos)`` tensor of combo-probabilities at the next timestep.
@@ -43,10 +45,12 @@ class RegimeTransition(torch.nn.Module):
 
 class StaticTransition(RegimeTransition):
     """
-    A static mixture: the regimes are independent across timesteps, so the regime-prior at every timestep is
-    ``base_probs`` (whatever the previous posterior). It has no parameters. With latent classes
-    (``MixtureModel(classes=...)``), the regimes are independent across timesteps *given* the class, which stays
-    fixed: each group's base-rates are a mixture over the classes, learned from all of its timesteps.
+    A transition with regimes that are independent across timesteps, so the regime-prior at every timestep is
+    ``base_probs``, whatever the previous posterior was. It has no parameters.
+
+    With latent classes (``MixtureModel(classes=...)``), the regimes are independent across timesteps given the
+    class. A group's class stays fixed, so its base-rates are a mixture over the classes, learned from all of its
+    timesteps.
 
     :param num_combos: The number of regime-combos.
     """
@@ -57,17 +61,18 @@ class StaticTransition(RegimeTransition):
 
 class StickyTransition(RegimeTransition):
     """
-    Each regime-combo ``i`` persists with probability ``stay_i``; otherwise the next combo is drawn from a shared
-    distribution ``b``.
+    A transition whose regimes persist over time, e.g. a group in an outlier regime is likely to stay in it at the next
+    timestep. This is the default transition.
 
-    Rather than learning ``b`` directly, it's derived so that the stationary distribution of the transition matrix ``T``
-    is ``base_probs`` (``b ∝ base_probs * (1 - stay)``). So ``base_probs`` keeps its interpretation as the long-run
-    probability of each combo, and is also the initial distribution. With ``stay = 0`` this reduces to a static mixture
-    where the combo-prior is always ``base_probs`` (as in :class:`StaticTransition`). (If the base-rates vary over time
-    -- components with predictors -- then ``base_probs`` is the stationary distribution for the current predictors.)
+    Each regime-combo ``i`` persists with a learned probability ``stay_i``. Otherwise, the next combo is drawn from a
+    shared distribution ``b``. We don't learn ``b`` directly. Instead, it's set to ``b ∝ base_probs * (1 - stay)``,
+    which makes ``base_probs`` the stationary distribution of the transition. That way ``base_probs`` keeps its
+    meaning as the long-run probability of each combo. It's also the initial distribution. With ``stay = 0``, this is
+    the same as :class:`StaticTransition`. If components have predictors, the base-rates vary over time, and
+    ``base_probs`` is the stationary distribution for the current predictors.
 
     :param num_combos: The number of regime-combos.
-    :param stay_init: Initial value for the probability of persisting in the current combo.
+    :param stay_init: The initial probability of persisting in the current combo.
     """
 
     def __init__(self, num_combos: int, stay_init: float = 0.1):
@@ -80,7 +85,7 @@ class StickyTransition(RegimeTransition):
 
     def get_stay_prob(self) -> torch.Tensor:
         """
-        :return: A ``(num_combos,)`` tensor: the probability of persisting in each combo, ``stay``.
+        Returns ``stay``, the probability of persisting in each combo, as a ``(num_combos,)`` tensor.
         """
         return torch.sigmoid(self._stay_logit)
 
@@ -98,10 +103,10 @@ class StickyTransition(RegimeTransition):
 
     def get_matrix(self, base_probs: torch.Tensor) -> torch.Tensor:
         """
-        The transition-matrix, for inspection and testing (``forward()`` applies it without building it).
+        Builds the transition-matrix, for inspection and testing. (``forward()`` applies it without building it.)
 
-        :param base_probs: A ``(num_combos,)`` tensor (so not for components with predictors, whose base-rates vary
-         by group).
+        :param base_probs: A ``(num_combos,)`` tensor. Components with predictors have base-rates that vary by group,
+         so this doesn't support them.
         :return: The ``(num_combos, num_combos)`` transition-matrix.
         """
         stay = self.get_stay_prob()

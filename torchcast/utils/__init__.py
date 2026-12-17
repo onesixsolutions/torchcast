@@ -1,14 +1,13 @@
 """
-This module includes:
+Utilities for getting data into and out of torchcast models, and for training them:
 
-* Data-utils, such as those for converting time-series data from a Pandas DataFrame into a PyTorch
-  :class:`torch.utils.data.Dataset` and/or :class:`torch.utils.data.DataLoader`, as well as a function for handling
-  implicit missing data.
-* A function for adding calendar-features: i.e. weekly/daily/yearly season dummy-features for usage as predictors.
-* A function for creating a simple baseline model, against which to compare more sophisticated forecasting models.
-* Simple trainer classes for PyTorch models, with specialized subclasses for torchcast's model-classes, as well as a
-  special class for training neural networks to embed complex seasonal patterns into lower dimensional embeddings.
-* A 'Stopping' class for controlling convergence/stopping for the `fit()` method in state-space models.
+* Data-utils that turn a pandas DataFrame into a :class:`.TimeSeriesDataset` or :class:`.TimeSeriesDataLoader`, and
+  :func:`.complete_times`, which makes implicit missing data explicit.
+* :func:`.add_season_features`, which adds fourier-series features of the time, for use as seasonal predictors.
+* :func:`.make_baseline`, a simple baseline forecast to compare more sophisticated models against.
+* Simple trainers for PyTorch models, including torchcast's models when the data are too big for ``fit()``, and
+  trainers for networks that embed complex seasonal patterns into a few dimensions.
+* :class:`.Stopping`, which decides when a state-space model's ``fit()`` has converged.
 """
 
 from .features import add_season_features

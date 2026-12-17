@@ -11,11 +11,12 @@ STANDARD_REGIME_ID = '__standard__'
 
 class StandardRegime(torch.nn.Module):
     """
-    A measure's standard regime -- the usual measurement model, from which a :class:`MixtureComponent` is an offset.
-    Has the same interface as a component, so the regimes of a measure (e.g. in ``MixtureModel.core_combos``) can be
-    handled alike: zero offset, zero extra variance, and the fixed logit (0) that the components' logits are relative
-    to.
-    (Created by the :class:`.MixtureModel`. Has no parameters: its values are buffers, so they follow ``.to()``.)
+    A measure's usual measurement model, the regime that each :class:`MixtureComponent` is an offset from.
+
+    It has the same interface as a component, so code can loop over a measure's regimes (e.g. in
+    ``MixtureModel.core_combos``) without special-casing it. Its offset and extra variance are zero, and its logit is
+    fixed at 0; the components' logits are relative to it. The :class:`.MixtureModel` creates these. They have no
+    parameters, and their values are buffers so that they follow ``.to()``.
     """
     is_standard = True
     id = STANDARD_REGIME_ID
@@ -30,13 +31,14 @@ class StandardRegime(torch.nn.Module):
 
     @property
     def qualified_id(self) -> str:
-        """``'{measure}.__standard__'``."""
+        """The regime's name across all measures, ``'{measure}.__standard__'``."""
         return f'{self.measure}.{self.id}'
 
     def get_logit(self, X: Optional[torch.Tensor] = None) -> torch.Tensor:
         """
-        :param X: Ignored (the standard regime has no predictors).
-        :return: The fixed logit, 0, that the components' logits are relative to.
+        Returns the fixed logit, 0, that the components' logits are relative to.
+
+        :param X: Ignored, since the standard regime has no predictors.
         """
         return self.logit
 
@@ -46,25 +48,28 @@ class StandardRegime(torch.nn.Module):
 
 class MixtureComponent(torch.nn.Module):
     """
-    An alternative ('weird') regime for a single measure: a learned offset from the usual state-mean, and a learned
-    increase in measurement noise.
+    An alternative regime for a measure, for observations that the usual model explains badly (e.g. occasional low
+    outliers).
+
+    In this regime, an observation is the usual measured-mean plus a learned offset, and its measurement-noise
+    variance has a learned amount added. Pass components to a model with its ``mixture`` argument.
 
     :param measure: The measure this component applies to.
-    :param offset_init: Initial value for the component's offset, relative to the standard regime's measured-mean. For
-     example, if you know you're tracking anomalously low values, you can pick a value several standard-deviations
-     below the global average).
-    :param prob_init: Initial value for the component's base-rate, i.e. the long-run probability that an observation
-     for ``measure`` comes from this component (exact when it's the only component for this measure). With
-     ``predictors``, this is the base-rate when the predictors are zero.
-    :param id: A unique identifier (within the measure). ``'__standard__'`` is reserved for the standard regime.
-    :param predictors: Optional names of predictors of the component's base-rate: each has a learned coefficient,
-     added to the component's logit (vs. the standard regime). E.g. a treatment that makes this regime more common.
-     The predictors are passed to the model's ``forward()`` as a ``(num_groups, num_timesteps, len(predictors))``
-     tensor ``X`` (see ``model_mat_kwarg_name``) -- or, to use a different tensor than other consumers of ``X`` (e.g.
-     a ``LinearModel``), as ``{id}__X``. Like the predictors of a ``LinearModel``, they need to cover the forecast
-     horizon too: the combo-prior for each timestep uses that timestep's predictors.
-    :param model_mat_kwarg_name: The name of the ``forward()`` keyword-argument with the predictors (as for
-     ``LinearModel``). Default 'X'.
+    :param offset_init: The initial offset from the standard regime's measured-mean. For example, if you're tracking
+     anomalously low values, you might start it several standard-deviations below the typical value.
+    :param prob_init: The initial base-rate, which is the long-run probability that an observation of ``measure``
+     comes from this component. It's exact when this is the measure's only component. With ``predictors``, it's the
+     base-rate when the predictors are zero.
+    :param id: A name for the component, unique within its measure. ``'__standard__'`` is reserved for the standard
+     regime.
+    :param predictors: Optional names of predictors of the base-rate, e.g. a treatment that makes this regime more
+     common. Each gets a learned coefficient, added to the component's logit. You pass them to the model's
+     ``forward()`` as a ``(num_groups, num_timesteps, len(predictors))`` tensor ``X``. If other consumers of ``X``
+     (e.g. a ``LinearModel``) need a different tensor, pass this one as ``{id}__X`` instead. Like a
+     ``LinearModel``'s predictors, they need to cover the forecast horizon, since each timestep's regime
+     probabilities use that timestep's predictors.
+    :param model_mat_kwarg_name: The name of the ``forward()`` keyword-argument with the predictors, as for
+     ``LinearModel``. Default 'X'.
     """
 
     is_standard = False
@@ -101,13 +106,15 @@ class MixtureComponent(torch.nn.Module):
 
     @property
     def qualified_id(self) -> str:
-        """``'{measure}.{id}'``: unique across all of a model's components (``id`` is unique within a measure)."""
+        """The component's name across all measures, ``'{measure}.{id}'``. (``id`` is only unique within a measure.)"""
         return f'{self.measure}.{self.id}'
 
     def get_logit(self, X: Optional[torch.Tensor] = None) -> torch.Tensor:
         """
-        :param X: If the component has predictors, a ``(..., len(predictors))`` tensor.
-        :return: The logit vs. the standard regime: a scalar, or ``X.shape[:-1]`` with predictors.
+        Returns the component's logit relative to the standard regime. Without predictors it's a scalar; with them
+        it has shape ``X.shape[:-1]``.
+
+        :param X: If the component has predictors, a ``(..., len(predictors))`` tensor of them.
         """
         if not self.predictors:
             return self.logit
