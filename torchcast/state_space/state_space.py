@@ -1084,6 +1084,8 @@ class _OptimizerClosure:
     # what an unusable evaluation (invalid covariances, or a non-finite loss) returns: far above any real loss, so a
     # line search backs off from it, but finite (see ``__call__``)
     BAD_LOSS = 1e10
+    # A huge gradient would corrupt L-BFGS's curvature estimate even when the loss is finite
+    BAD_GRAD = 1e10
 
     def __init__(self,
                  ss_model: StateSpaceModel,
@@ -1110,6 +1112,25 @@ class _OptimizerClosure:
 
     def _flat_params(self) -> torch.Tensor:
         return torch.cat([p.detach().reshape(-1) for p in self._params])
+
+    def _zero_out_grads_(self):
+        if not self.num_evals:
+            raise RuntimeError("Had to zero out gradients on first eval, bad inits.")
+        for p in self._params:
+            p.grad = torch.zeros_like(p)
+
+    def _increment_bad_count_(self):
+        self._bad_count += 1
+        if self._bad_count > self._max_bad_count:
+            raise RuntimeError(
+                "Optimizer cannot find a region of param-space where params/grads are valid. "
+                "Try again, potentially with a lower learning-rate."
+            )
+
+    @classmethod
+    def _is_safe_grad(cls, value: torch.Tensor) -> bool:
+        # (``abs() <= BAD_GRAD`` is False for nan, so this also rejects nan and inf)
+        return bool((value.abs() <= cls.BAD_GRAD).all())
 
     def __call__(self):
         # L-BFGS with ``max_iter=1`` (as ``fit()`` uses it, to check stopping each iteration) starts every ``step()`` by
@@ -1140,18 +1161,22 @@ class _OptimizerClosure:
             # parameter proposal. the loss is large but finite, with zero gradients: an *infinite* loss breaks the
             # strong-wolfe line search's cubic interpolation (inf - inf), whose next trial step is then nan.
             # for simpler optimizers, will stall out and falsely converge, but that would have happened anyways.
-            self._bad_count += 1
-            if self._bad_count > self._max_bad_count:
-                raise RuntimeError(
-                    "Optimizer cannot find a region of param-space where all covs are valid. "
-                    "Try again, potentially with a lower learning-rate."
-                )
-            for p in self._params:
-                p.grad = torch.zeros_like(p)
+            self._increment_bad_count_()
+            self._zero_out_grads_()
             return torch.tensor(self.BAD_LOSS)
-        self._bad_count = 0
 
+        #
         loss.backward()
+
+        # above we checked loss itself, here we check gradients:
+        bad_grad = any(not self._is_safe_grad(p.grad) for p in self._params if p.grad is not None)
+        if bad_grad:
+            self._increment_bad_count_()
+            self._zero_out_grads_()
+            return torch.tensor(self.BAD_LOSS)
+
+        #
+        self._bad_count = 0
         self.num_evals += 1
         self._cache = (flat_params,
                        loss.detach().clone(),

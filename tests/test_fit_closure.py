@@ -105,3 +105,101 @@ def test_bad_trial_point_backtracks(bad):
     assert len(losses) == 4 and all(map(math.isfinite, losses)), losses
     assert all(later <= earlier + 1e-6 for earlier, later in zip(losses, losses[1:]))
     assert all(torch.isfinite(p).all() for p in kf.parameters())
+
+
+def _fit_with_bad_evals(get_loss_fun, max_iter: int = 4, optimizer=None) -> tuple[KalmanFilter, list]:
+    y, X = _data()
+    torch.manual_seed(1)
+    kf = _make_kf()
+    if callable(optimizer):
+        optimizer = optimizer(kf)
+    losses = []
+    kf.fit(
+        y,
+        X=X,
+        get_loss=get_loss_fun,
+        optimizer=optimizer,
+        stopping=Stopping(abstol=0., max_iter=max_iter),
+        callbacks=[losses.append],
+        verbose=0
+    )
+    return kf, losses
+
+
+def _assert_fit_ok(kf: KalmanFilter, losses: list, max_iter: int = 4):
+    assert len(losses) == max_iter and all(map(math.isfinite, losses)), losses
+    assert all(later <= earlier + 1e-6 for earlier, later in zip(losses, losses[1:]))
+    assert all(torch.isfinite(p).all() for p in kf.parameters())
+
+
+def test_bad_first_trial_point_backtracks():
+    # evaluation 2 is the first line-search trial step after the one successful evaluation (at the initial params): an
+    # overshoot there is the most common bad evaluation, and the fit should back off rather than raise
+    calls = {'n': 0}
+
+    def get_loss(pred, _y):
+        calls['n'] += 1
+        if calls['n'] == 2:
+            raise torch.linalg.LinAlgError('simulated')
+        return -pred.log_prob(_y).mean()
+
+    _assert_fit_ok(*_fit_with_bad_evals(get_loss))
+
+
+def _scale_grad(loss: torch.Tensor, multi: float) -> torch.Tensor:
+    # same (finite) loss, but every gradient is multiplied by ``multi``
+    loss.register_hook(lambda g: g * multi)
+    return loss
+
+
+@pytest.mark.parametrize('multi', [float('nan'), 1e15, -1e15, float('inf')])
+def test_bad_grad_trial_point_backtracks(multi):
+    # a finite loss with nan/huge gradients at a trial point is unusable too: it would corrupt L-BFGS's history
+    calls = {'n': 0}
+
+    def get_loss(pred, _y):
+        calls['n'] += 1
+        loss = -pred.log_prob(_y).mean()
+        if calls['n'] in (2, 3):
+            return _scale_grad(loss, multi)
+        return loss
+
+    _assert_fit_ok(*_fit_with_bad_evals(get_loss))
+
+
+@pytest.mark.parametrize('bad', ['linalg_error', 'nan_grad'])
+def test_bad_first_eval_raises(bad):
+    # at the initial params there's nothing to back off to: zero gradients there would make L-BFGS report convergence
+    def get_loss(pred, _y):
+        loss = -pred.log_prob(_y).mean()
+        if bad == 'linalg_error':
+            raise torch.linalg.LinAlgError('simulated')
+        return _scale_grad(loss, float('nan'))
+
+    with pytest.raises(RuntimeError, match='first eval'):
+        _fit_with_bad_evals(get_loss)
+
+
+def test_persistent_bad_grads_raise():
+    # if every evaluation after the first is unusable, the bad count isn't reset by them and the fit gives up
+    calls = {'n': 0}
+
+    def get_loss(pred, _y):
+        calls['n'] += 1
+        loss = -pred.log_prob(_y).mean()
+        if calls['n'] > 1:
+            return _scale_grad(loss, float('nan'))
+        return loss
+
+    with pytest.raises(RuntimeError, match='cannot find a region'):
+        _fit_with_bad_evals(get_loss, max_iter=10)
+
+
+def test_params_without_grads():
+    # a user-built optimizer can include params that never get a gradient (here: a frozen one), whose ``grad`` is None
+
+    def make_optimizer(kf: KalmanFilter) -> torch.optim.Optimizer:
+        next(kf.parameters()).requires_grad_(False)
+        return torch.optim.LBFGS(kf.parameters(), max_iter=1, max_eval=25, line_search_fn='strong_wolfe')
+
+    _assert_fit_ok(*_fit_with_bad_evals(lambda pred, _y: -pred.log_prob(_y).mean(), optimizer=make_optimizer))
