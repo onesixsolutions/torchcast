@@ -10,6 +10,7 @@ from torchcast.process import LocalLevel, LinearModel
 from torchcast.mixture import MixtureModel
 from torchcast.mixture.component import MixtureComponent
 from torchcast.mixture.latent_class import LatentClass
+from torchcast.mixture.class_transition import StickyClassTransition
 from torchcast.mixture.regime_transition import RegimeTransition, StickyTransition, StaticTransition
 
 
@@ -1323,6 +1324,165 @@ def test_latent_classes_fit():
         p_low = pred.get_mixture('y').probs[:, -1, 1]
         assert (p_low[frequent].mean() / p_low[~frequent].mean()) > 5
 
+
+
+def test_class_transition_default_and_old_pickles():
+    """
+    Without a ``class_transition`` (the default), classes are fixed and there are no extra parameters; a model pickled
+    before class transitions existed (no attribute at all) predicts the same. A class transition adds one stay-logit
+    per class, and is validated against the classes.
+    """
+    y = _make_y()
+    kf = _make_kf(['y1', 'y2'], ['y1', 'y2'], classes=_classes(2., 3.))
+    assert kf.mixture.class_transition is None
+    assert not any('class_transition' in k for k in kf.state_dict())
+    with torch.no_grad():
+        pred = kf(y, out_timesteps=20)
+        del kf.mixture.class_transition
+        pred_old = kf(y, out_timesteps=20)
+    assert torch.equal(pred.means, pred_old.means) and torch.equal(pred.combo_probs, pred_old.combo_probs)
+
+    kf2 = _make_kf(['y1', 'y2'], ['y1', 'y2'], classes=_classes(2., 3.),
+                   class_transition=StickyClassTransition(num_classes=3))
+    extra = set(kf2.state_dict()) - set(kf.state_dict())
+    assert extra == {'mixture.class_transition._stay_logit'}
+    assert torch.allclose(kf2.mixture.class_transition.get_stay_prob(), torch.full((3,), .99))
+    # a warm start from a model without it keeps the new parameter's initial value:
+    kf2.load_state_dict(kf.state_dict(), strict=False)
+
+    with pytest.raises(ValueError, match="requires `classes`"):
+        _make_kf(['y1'], ['y1'], class_transition=StickyClassTransition(num_classes=2))
+    with pytest.raises(ValueError, match="3 classes, but"):
+        _make_kf(['y1'], ['y1'], classes=_classes(2.), class_transition=StickyClassTransition(num_classes=3))
+    with pytest.raises(ValueError, match="min_stay"):
+        StickyClassTransition(num_classes=2, stay_init=.9, min_stay=.95)
+
+
+@torch.no_grad()
+def test_class_transition_matrix():
+    """
+    The class-chain keeps the class prior stationary and moves mass between classes with each regime carried over;
+    then the within-class transition applies as before. Probabilities still sum to 1.
+    """
+    torch.manual_seed(1)
+    per_class = 4
+    mixture = MixtureModel(
+        [MixtureComponent(measure=m, offset_init=0., prob_init=.1, id=m) for m in ['a', 'b']],
+        classes=[LatentClass('c0'), LatentClass('c1', relative_rate_init={'a.a': 2.}),
+                 LatentClass('c2', relative_rate_init={'b.b': 2.})],
+        class_transition=StickyClassTransition(num_classes=3, stay_init=.9, min_stay=.5),
+    )
+    mixture._class_prior_logits.normal_()
+    mixture.class_transition._stay_logit.normal_()
+    mixture.transition._stay_logit.normal_()
+    stay = mixture.class_transition.get_stay_prob()
+    assert (stay > .5).all() and (stay < 1).all()
+    log_prior = mixture._class_log_prior
+    C = mixture.class_transition.get_matrix(log_prior)
+    assert torch.allclose(C.sum(-1), torch.ones(3))
+    assert torch.allclose(log_prior.exp() @ C, log_prior.exp(), atol=1e-6)
+
+    base_probs = mixture.get_base_probs()
+    posterior = torch.softmax(torch.randn(5, mixture.num_combos), -1)
+    nxt = mixture.get_next_prior(posterior, base_probs)
+    assert torch.allclose(nxt.sum(-1), torch.ones(5), atol=1e-6)
+    assert torch.allclose(mixture._get_class_probs(nxt), mixture._get_class_probs(posterior) @ C, atol=1e-6)
+    # the same as switching classes (regimes carried over: C kron identity), then the fixed-class model:
+    switched = posterior @ torch.kron(C, torch.eye(per_class))
+    class_transition = mixture.class_transition
+    mixture.class_transition = None
+    assert torch.allclose(nxt, mixture.get_next_prior(switched, base_probs), atol=1e-6)
+    # and from the class prior, the class prior stays:
+    mixture.class_transition = class_transition
+    assert torch.allclose(mixture._get_class_probs(mixture.get_next_prior(base_probs.expand(2, -1), base_probs)),
+                          log_prior.exp().expand(2, -1), atol=1e-6)
+    # if every stay rounds to 1, nothing moves (and nothing is nan):
+    class_transition._stay_logit.fill_(100.)
+    assert torch.allclose(mixture._get_class_probs(mixture.get_next_prior(posterior, base_probs)),
+                          mixture._get_class_probs(posterior), atol=1e-6)
+
+
+@pytest.mark.parametrize('switching', [False, True])
+@torch.no_grad()
+def test_class_transition_tracks_a_change(switching: bool):
+    """
+    A group with frequent low outliers for 100 timesteps, then none for 100: with fixed classes it stays in the
+    frequent class (all its evidence still counts), so its probability of a low outlier stays high; with class
+    switching it moves to the rare class.
+    """
+    torch.manual_seed(0)
+    num_times = 200
+    y = torch.randn(1, num_times).cumsum(1) * .05
+    is_low = (torch.rand(1, num_times) < .5) & (torch.arange(num_times) < 100)
+    y[is_low] -= 4.
+    kf = KalmanFilter(
+        processes=[LocalLevel(id='level')],
+        measures=['y'],
+        mixture=MixtureModel(
+            [MixtureComponent(measure='y', offset_init=-4., prob_init=.02, id='low')],
+            classes=[LatentClass('rare'), LatentClass('frequent', relative_rate_init={'y.low': 50.})],
+            transition=StaticTransition(num_combos=2),
+            class_transition=StickyClassTransition(num_classes=2, stay_init=.95) if switching else None,
+        ),
+    )
+    pred = kf(y.unsqueeze(-1))
+    p_frequent = pred.latent_class_probs[0, :, 1]
+    p_low = pred.get_mixture('y').probs[0, :, 1]
+    assert p_frequent[99] > .9
+    if switching:
+        assert p_frequent[-1] < .2 and p_low[-1] < .1
+    else:
+        assert p_frequent[-1] > .8 and p_low[-1] > .4
+
+
+def test_class_transition_gradients_and_fit():
+    """Gradients reach the stay-logits and are finite; a short fit runs."""
+    y = _make_y()
+    kf = _make_kf(['y1', 'y2'], ['y1'], classes=_classes(3.), class_transition=StickyClassTransition(num_classes=2))
+    kf(y).log_prob(y).sum().backward()
+    grad = kf.mixture.class_transition._stay_logit.grad
+    assert torch.isfinite(grad).all() and (grad.abs() > 0).all()
+    assert all(torch.isfinite(p.grad).all() for p in kf.parameters() if p.grad is not None)
+    kf.fit(y, stopping={'max_iter': 3}, verbose=0)
+    assert torch.isfinite(kf.mixture.class_transition._stay_logit).all()
+
+
+def test_class_transition_hessian_when_class_certain():
+    """
+    As with fixed classes (``test_latent_classes_hessian_when_class_certain``): finite second derivatives when one
+    class's mass underflows in float32.
+    """
+    torch.manual_seed(0)
+    mixture = MixtureModel(
+        [MixtureComponent(measure='y', offset_init=-4., prob_init=.1, id='low')],
+        classes=[LatentClass('a'), LatentClass('b', relative_rate_init={'y.low': 3.})],
+        class_transition=StickyClassTransition(num_classes=2, stay_init=1 - 1e-6),
+    )
+    base_probs = mixture.get_base_probs().detach()
+    logits = torch.tensor([[0., -1., -46., -47.]], requires_grad=True)
+    posterior = torch.softmax(logits, -1)
+    prior = mixture.get_next_prior(posterior, base_probs)
+    assert torch.allclose(prior.sum(-1), torch.ones(1))
+    grad, = torch.autograd.grad((prior * torch.randn(prior.shape)).sum(), logits, create_graph=True)
+    assert torch.isfinite(grad).all()
+    hvp, = torch.autograd.grad((grad * torch.randn(grad.shape)).sum(), logits)
+    assert torch.isfinite(hvp).all()
+
+
+@torch.no_grad()
+def test_simulate_class_switching():
+    """Simulated trajectories switch class at about the rate the class-chain says, and keep the class prior."""
+    torch.manual_seed(0)
+    kf = _make_kf(['y1'], ['y1'], classes=_classes(2.), transition=StaticTransition(num_combos=2),
+                  class_transition=StickyClassTransition(num_classes=2, stay_init=.9))
+    kf.mixture._class_prior_logits.fill_(-1.)
+    sim_class = kf.simulate(out_timesteps=40, num_groups=500).latent_class_probs[..., 1]  # (groups, times)
+    switched = (sim_class[:, 1:] != sim_class[:, :-1]).float().mean()
+    C = kf.mixture.class_transition.get_matrix(kf.mixture._class_log_prior)
+    prior = kf.mixture._class_log_prior.exp()
+    expected = prior[0] * C[0, 1] + prior[1] * C[1, 0]
+    assert abs(switched - expected) < .02
+    assert abs(sim_class.mean() - prior[1]) < .04
 
 def test_component_params_from_arrays():
     # one-element arrays (e.g. computed from data) become scalar params, so their offsets stack with other measures'

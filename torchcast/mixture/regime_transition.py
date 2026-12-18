@@ -15,8 +15,8 @@ class RegimeTransition(torch.nn.Module):
     ``num_combos`` is the number per class): the :class:`MixtureModel` applies it to each class separately -- to the
     combo-probabilities given the class, with that class's base-rates (normalized within the class), as if each class
     of each group were a separate group (``(num_groups * num_classes, num_combos)`` tensors) -- and scales the result
-    by the probability of the class. So groups never change class, and the classes share the transition's
-    parameters, differing only in their base-rates.
+    by the probability of the class. So the transition never changes a group's class (only the model's optional
+    ``class_transition`` does), and the classes share the transition's parameters, differing only in their base-rates.
     """
 
     def __init__(self, num_combos: int):
@@ -46,7 +46,8 @@ class StaticTransition(RegimeTransition):
     A static mixture: the regimes are independent across timesteps, so the regime-prior at every timestep is
     ``base_probs`` (whatever the previous posterior). It has no parameters. With latent classes
     (``MixtureModel(classes=...)``), the regimes are independent across timesteps *given* the class, which stays
-    fixed: each group's base-rates are a mixture over the classes, learned from all of its timesteps.
+    fixed (without a ``class_transition``): each group's base-rates are a mixture over the classes, learned from all of
+    its timesteps.
 
     :param num_combos: The number of regime-combos.
     """

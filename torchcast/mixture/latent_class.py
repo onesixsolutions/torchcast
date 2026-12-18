@@ -5,7 +5,8 @@ class LatentClass:
     """
     A latent class of groups, for :class:`MixtureModel`'s ``classes``: groups in this class have their own base-rate
     for each component. Which class a group is in isn't known; the model learns each class's base-rates, and its
-    posterior over each group's class accumulates evidence over all of the group's timesteps.
+    posterior over each group's class accumulates evidence over all of the group's timesteps (or, with the model's
+    ``class_transition``, over its recent ones).
 
     The first of a model's classes is the reference: its base-rates are the components' own (see
     :class:`MixtureComponent`'s ``prob_init``). Each other class's base-rates are relative to the reference's, via

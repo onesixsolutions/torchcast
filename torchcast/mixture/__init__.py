@@ -17,8 +17,10 @@ probabilities are tracked jointly over this table, allowing p(measure_x=weird) t
 Optionally, groups can belong to latent classes (``MixtureModel(..., classes=[LatentClass(...), ...])``) with their own
 base-rates for each component -- a discrete random effect on the base-rates, e.g. some customers have outliers much more
 often than others. The table of combos is then repeated once per class. Classes share the transition (it applies within
-each class), and a group never changes class, so its posterior over classes accumulates evidence over all of its
-timesteps, and carries over into forecasts.
+each class), and by default a group never changes class, so its posterior over classes accumulates evidence over all
+of its timesteps, and carries over into forecasts. Optionally, groups can change class over time
+(``MixtureModel(..., class_transition=StickyClassTransition(...))``), so that old evidence fades and a group whose
+behavior changes can move to another class.
 
 Optionally, a component's offset can adapt to each group (``MixtureComponent(..., adaptive_offset=True)``; see
 :class:`AdaptiveOffset`): each group's offset is a positive multiple of the component's, learned from the group's own
@@ -33,4 +35,5 @@ from .regime_transition import RegimeTransition, StaticTransition, StickyTransit
 from .adaptive_offset import AdaptiveOffset
 from .component import MixtureComponent, StandardRegime, STANDARD_REGIME_ID
 from .latent_class import LatentClass
+from .class_transition import StickyClassTransition
 from .model import MixtureModel
