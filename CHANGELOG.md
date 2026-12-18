@@ -17,6 +17,17 @@
 - The per-group state is carried in `StateTuple.offset_state` (so `get_state_at_times()` continues it), and outputs
   (`get_mixture()`, `to_dataframe()`, `sample()`, `log_prob()`) use each row's own offset.
 
+### New feature: latent classes can change over time (experimental)
+
+- `MixtureModel(..., classes=[...], class_transition=StickyClassTransition(num_classes=...))` lets a group move
+  between latent classes. Without it a group's class is fixed, so its posterior over classes accumulates evidence over
+  all of its history and can't follow a group whose outlier rate changes for good. Each class has a learned
+  probability of staying, per timestep (`stay_init` default .99, with an optional floor `min_stay`); on leaving, the
+  next class is drawn in proportion to the class prior times `1 - stay`, so the class prior stays the long-run share
+  of groups in each class. The regime carries over when the class changes. The default (`None`) adds no parameters,
+  and models saved before this predict as before. Other class-chains can subclass `ClassTransition` and implement
+  `get_matrix()`.
+
 ### Bug fixes
 
 - `Stopping(monitor_params=<callable>)` raised a `KeyError` instead of monitoring the parameters the callable

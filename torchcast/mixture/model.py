@@ -5,6 +5,7 @@ from typing import Sequence, Optional, Mapping, Union
 import torch
 
 from torchcast.mixture import LatentClass, MixtureComponent, StandardRegime, StickyTransition
+from torchcast.mixture.class_transition import ClassTransition
 from torchcast.mixture.regime_transition import RegimeTransition
 
 RegimeType = Union[StandardRegime, MixtureComponent]
@@ -43,18 +44,24 @@ class MixtureModel(torch.nn.Module):
      the classes have prior logits (both fixed at 0 for the first class, for identifiability). Otherwise the classes
      are the same: the ``transition`` is shared, applied within each class with that class's base-rates
      (see :class:`RegimeTransition`), so its ``num_combos`` is the number of combos per class
-     (``len(self.core_combos)``); and groups never change class. The initial values come from each class's
+     (``len(self.core_combos)``); and groups never change class, unless there's a ``class_transition``. The initial
+     values come from each class's
      ``membership_prob_init`` and ``relative_rate_init``; the latter is required for all but the first class, since
      otherwise the classes would be symmetric. Only the bookkeeping of combo-probabilities grows with ``K``: combos
      with the same observable regimes share a state-update and likelihood (see :func:`get_effective_combos`). Use
      ``Predictions.latent_class_probs`` for the posterior probability of each class.
+    :param class_transition: Optional, with ``classes``: a :class:`ClassTransition` (e.g. a
+     :class:`StickyClassTransition`), letting groups change class over time. Without it (the default), a group's
+     class is fixed, so its posterior over classes accumulates evidence over all of its timesteps and can't follow a
+     group whose behavior changes.
     """
 
     def __init__(self,
                  components: Sequence[MixtureComponent],
                  transition: Optional[RegimeTransition] = None,
                  joseph_form: bool = True,
-                 classes: Optional[Sequence[LatentClass]] = None):
+                 classes: Optional[Sequence[LatentClass]] = None,
+                 class_transition: Optional[ClassTransition] = None):
         super().__init__()
         if not components:
             raise ValueError("`components` cannot be empty.")
@@ -101,11 +108,22 @@ class MixtureModel(torch.nn.Module):
             )
         self.transition = transition
 
+        if class_transition is not None:
+            if not self.has_classes:
+                raise ValueError("`class_transition` requires `classes`.")
+            if class_transition.num_classes != self.num_classes:
+                raise ValueError(
+                    f"`class_transition` has {class_transition.num_classes} classes, but `classes` has "
+                    f"{self.num_classes}."
+                )
+        self.class_transition = class_transition
+
     def get_next_prior(self, posterior: torch.Tensor, base_probs: torch.Tensor) -> torch.Tensor:
         """
         The combo-prior at the next timestep: ``self.transition`` applied to the combo-posterior. With latent
         classes, it's applied within each class (see :class:`RegimeTransition`), so the probability of each class is
-        unchanged.
+        unchanged -- unless there's a ``class_transition``, which first moves probability between the classes (each
+        combo's regimes carried over).
 
         :param posterior: A ``(num_groups, num_combos)`` tensor of combo-probabilities at the current timestep.
         :param base_probs: A ``(num_combos,)`` or ``(num_groups, num_combos)`` tensor, for the next timestep.
@@ -113,6 +131,10 @@ class MixtureModel(torch.nn.Module):
         """
         if not self.has_classes:
             return self.transition(posterior, base_probs)
+        # (getattr: models pickled before class transitions existed have fixed classes)
+        class_transition = getattr(self, 'class_transition', None)
+        if class_transition is not None:
+            posterior = class_transition(self._by_class(posterior), self._class_log_prior).flatten(-2)
         class_mass, within = self._split_classes(posterior)
         _, within_base = self._split_classes(base_probs.expand_as(posterior))
         return self._merge_classes(class_mass, self.transition(within, within_base))
