@@ -19,6 +19,9 @@ from typing import Optional, Union
 
 import torch
 
+# (the floor on a mixture component's update-weight in the update step, so that a weight of 0 stays finite)
+_MIN_UPDATE_WEIGHT = 1e-6
+
 
 def _is_level_like(se: StateElement) -> bool:
     """
@@ -418,6 +421,22 @@ class KalmanFilter(StateSpaceModel):
         system_cov = measure_mat @ measured_cov + measure_cov + extra_cov  # (num_effective, G, M, M)
         combo_input = input - shift  # (num_effective, G, M)
         combo_measure_cov = measure_cov + extra_cov  # (num_effective, G, M, M)
+        # the system-covariance for the likelihood, before any down-weighting of the update below:
+        lik_system_cov = system_cov
+        update_weights = [
+            self.mixture.get_combo_update_weights(combo, measures, like=input) for combo in effective_combos
+        ]
+        if any(w is not None for w in update_weights):
+            # a measure in a regime with an update-weight w < 1 updates the state as if its innovation-variance were
+            # 1/w times as large (for the update only: the likelihood above and below uses the actual one), which
+            # scales its kalman gain by w when it's the only measure. (w is floored so that 0 stays finite: its gain is
+            # then a millionth of the full one.)
+            ones = torch.ones(len(measures), dtype=input.dtype, device=input.device)
+            weights = torch.stack([ones if w is None else w for w in update_weights]).unsqueeze(1)  # (E, 1, M)
+            weights = weights.clamp_min(_MIN_UPDATE_WEIGHT)
+            inflation = torch.diag_embed(system_cov.diagonal(dim1=-2, dim2=-1) * (1 / weights - 1))
+            system_cov = system_cov + inflation
+            combo_measure_cov = combo_measure_cov + inflation
         # the standard combo (the first) uses the model's covariance-update; the others, the mixture's:
         if self.joseph_form == self.mixture.joseph_form:
             groups = [(slice(None), self.joseph_form)]
@@ -439,7 +458,7 @@ class KalmanFilter(StateSpaceModel):
         ]
         log_liks = mvnorm_log_prob(
             resid=(input - shift - measured_mean)[..., score_idx],
-            cov=system_cov[..., score_idx.unsqueeze(-1), score_idx.unsqueeze(0)]
+            cov=lik_system_cov[..., score_idx.unsqueeze(-1), score_idx.unsqueeze(0)]
         ).T  # (G, num_effective)
 
         # posterior over the full combo-table; combos that are indistinguishable given `measures` share a likelihood

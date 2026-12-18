@@ -23,6 +23,11 @@ timesteps, and carries over into forecasts.
 Optionally, a component's offset can adapt to each group (``MixtureComponent(..., adaptive_offset=True)``; see
 :class:`AdaptiveOffset`): each group's offset is a positive multiple of the component's, learned from the group's own
 history as the filter runs.
+
+Optionally, a component's observations can update the state less than the standard regime's, or not at all
+(``MixtureComponent(..., update_weight=0.)``), while still counting fully in the likelihood. This matters when a
+component's offset is large: otherwise a state that's far too high can explain ordinary observations as that regime,
+and those readings hold it up.
 """
 from .regime_transition import RegimeTransition, StaticTransition, StickyTransition
 from .adaptive_offset import AdaptiveOffset

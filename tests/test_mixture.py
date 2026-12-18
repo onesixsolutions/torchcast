@@ -224,6 +224,108 @@ def test_update_step_univariate():
 
 
 @torch.no_grad()
+@pytest.mark.parametrize('update_weight', [1., .5, 0.])
+def test_update_weight_univariate(update_weight: float):
+    # a component's update-weight scales its regime's kalman gain, without changing the posterior over regimes:
+    kf = _make_kf(['y'], ['y'])
+    component = kf.mixture.components[0]
+    component.update_weight = update_weight
+    prob = .2
+
+    mean = torch.tensor([[1.0]])
+    cov = torch.tensor([[[.5]]])
+    H = torch.tensor([[[1.0]]])
+    R = torch.tensor([[[.3]]])
+    for obs in (1.2, -3.5):
+        input = torch.tensor([[obs]])
+        state = kf._update_step(
+            input=input, mean=mean, cov=cov, measured_mean=mean, measure_mat=H, measure_cov=R,
+            combo_prior=kf.mixture.get_base_probs().expand(1, -1),
+        )
+        S_n = cov + R
+        K_n = cov / S_n
+        mean_n = mean + K_n * (obs - mean)
+        cov_n = (1 - K_n) * cov
+        S_w = cov + R + component.extra_var
+        K_w = update_weight * cov / S_w
+        mean_w = mean + K_w * (obs - mean - component.offset)
+        cov_w = (1 - K_w) * cov
+        lik_n = Normal(mean, S_n.sqrt()).log_prob(input).exp()
+        lik_w = Normal(mean + component.offset, S_w.sqrt()).log_prob(input).exp()
+        w_w = prob * lik_w / (prob * lik_w + (1 - prob) * lik_n)
+        w_n = 1 - w_w
+        expected_mean = w_n * mean_n + w_w * mean_w
+        expected_cov = w_n * (cov_n + (mean_n - expected_mean) ** 2) + w_w * (cov_w + (mean_w - expected_mean) ** 2)
+
+        assert torch.allclose(state.combo_probs[:, 1], w_w.view(1), atol=1e-6)
+        assert torch.allclose(state.mean, expected_mean.view(1, 1), atol=1e-5)
+        assert torch.allclose(state.cov, expected_cov.view(1, 1, 1), atol=1e-5)
+
+
+@torch.no_grad()
+def test_update_weight_zero_with_correlated_measures():
+    # with two measures and correlated noise, a weight of 0 on one measure's regime gives the update from the other
+    # measure alone (not no update): the limit of inflating its innovation-variance is dropping it
+    kf = _make_kf(['y1', 'y2'], ['y1'])
+    kf.mixture.components[0].update_weight = 0.
+    mean = torch.tensor([[1.0, -.5]])
+    cov = torch.tensor([[[.5, .2], [.2, .4]]])
+    H = torch.eye(2).unsqueeze(0)
+    R = torch.tensor([[[.3, .15], [.15, .25]]])
+    input = torch.tensor([[-3.0, .4]])
+    state = kf._update_step(
+        input=input, mean=mean, cov=cov, measured_mean=mean, measure_mat=H, measure_cov=R,
+        combo_prior=torch.tensor([[0., 1.]]),  # (certain that y1 is in the component's regime)
+    )
+    # the update from y2 alone:
+    H2 = H[:, 1:]
+    S2 = H2 @ cov @ H2.transpose(-1, -2) + R[:, 1:, 1:]
+    K2 = cov @ H2.transpose(-1, -2) / S2
+    expected_mean = mean + (K2 @ (input[:, 1:] - mean[:, 1:]).unsqueeze(-1)).squeeze(-1)
+    expected_cov = cov - K2 @ H2 @ cov
+    assert torch.allclose(state.combo_probs, torch.tensor([[0., 1.]]), atol=1e-6)
+    assert torch.allclose(state.mean, expected_mean, atol=1e-5)
+    assert torch.allclose(state.cov, expected_cov, atol=1e-5)
+    # (and it isn't the prior: y2 still moved both states, through their covariance)
+    assert not torch.allclose(state.mean, mean, atol=1e-2)
+
+
+def test_update_weight_validation_and_old_pickles():
+    with pytest.raises(ValueError, match='update_weight'):
+        MixtureComponent(measure='y', offset_init=-4., prob_init=.2, id='low', update_weight=1.5)
+    # a component pickled before update weights existed updates fully:
+    kf = _make_kf(['y'], ['y'])
+    del kf.mixture.components[0].update_weight
+    assert kf.mixture.get_combo_update_weights(('y.y_low',), ['y'], like=torch.zeros(1)) is None
+    with torch.no_grad():
+        pred = kf(_make_y(num_measures=1))
+    assert torch.isfinite(pred.means).all()
+    # (and a weight of 0 runs end to end too)
+    kf.mixture.components[0].update_weight = 0.
+    with torch.no_grad():
+        assert torch.isfinite(kf(_make_y(num_measures=1)).means).all()
+
+
+@torch.no_grad()
+def test_update_weight_zero_stops_the_ratchet():
+    # a series that steps down from 4 to 0, with a component offset of -4: once the state is above 0, each 0 is
+    # plausible as the component's regime at a higher state, and that reading pulls the state up, so with full
+    # updates the state climbs instead of following the data down. With update_weight=0, only the standard
+    # reading moves the state, and it follows the data.
+    y = torch.zeros((1, 80, 1))
+    y[:, :8] = 4.
+    final = {}
+    for update_weight in (1., 0.):
+        kf = _make_kf(['y'], ['y'])
+        kf.mixture.components[0].update_weight = update_weight
+        means = kf(y).means[0, :, 0]
+        final[update_weight] = means[-1].item()
+        if update_weight == 1.:
+            assert final[1.] > means[7].item()  # (it rose after the data stepped down)
+    assert final[1.] > 2 and abs(final[0.]) < 1
+
+
+@torch.no_grad()
 def test_update_step_unobserved_mixture_measure():
     kf = _make_kf(['y1', 'y2'], ['y1'])
     kf_plain = _make_kf(['y1', 'y2'], [])
