@@ -10,7 +10,7 @@ from torchcast.process import LocalLevel, LinearModel
 from torchcast.mixture import MixtureModel
 from torchcast.mixture.component import MixtureComponent
 from torchcast.mixture.latent_class import LatentClass
-from torchcast.mixture.class_transition import StickyClassTransition
+from torchcast.mixture.class_transition import ClassTransition, StickyClassTransition
 from torchcast.mixture.regime_transition import RegimeTransition, StickyTransition, StaticTransition
 
 
@@ -1401,6 +1401,40 @@ def test_class_transition_matrix():
     assert torch.allclose(mixture._get_class_probs(mixture.get_next_prior(posterior, base_probs)),
                           mixture._get_class_probs(posterior), atol=1e-6)
 
+
+def test_custom_class_transition():
+    """
+    A class-chain only needs ``get_matrix()``: the base-class applies it, carrying each regime over. Sticky's own
+    ``forward()`` gives the same as applying its matrix.
+    """
+    class FullMatrix(ClassTransition):
+        def __init__(self, num_classes: int):
+            super().__init__(num_classes=num_classes)
+            self.logits = torch.nn.Parameter(torch.randn(num_classes, num_classes))
+
+        def get_matrix(self, class_log_prior):
+            return torch.softmax(self.logits, -1)
+
+    torch.manual_seed(0)
+    y = _make_y()
+    kf = _make_kf(['y1', 'y2'], ['y1'], classes=_classes(3.), class_transition=FullMatrix(num_classes=2))
+    kf(y).log_prob(y).sum().backward()
+    assert torch.isfinite(kf.mixture.class_transition.logits.grad).all()
+
+    with torch.no_grad():
+        by_class = torch.softmax(torch.randn(5, 6), -1).unflatten(-1, (2, 3))
+        log_prior = torch.log_softmax(torch.randn(2), 0)
+        C = kf.mixture.class_transition.get_matrix(log_prior)
+        expected = torch.stack([by_class[:, :, r] @ C for r in range(3)], -1)
+        assert torch.allclose(kf.mixture.class_transition(by_class, log_prior), expected, atol=1e-6)
+
+        sticky = StickyClassTransition(num_classes=2, stay_init=.8)
+        assert torch.allclose(sticky(by_class, log_prior), ClassTransition.forward(sticky, by_class, log_prior),
+                              atol=1e-6)
+    with pytest.raises(NotImplementedError):
+        ClassTransition(num_classes=2).get_matrix(log_prior)
+    with pytest.raises(ValueError, match="at least 2"):
+        ClassTransition(num_classes=1)
 
 @pytest.mark.parametrize('switching', [False, True])
 @torch.no_grad()

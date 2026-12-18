@@ -25,7 +25,8 @@
   probability of staying, per timestep (`stay_init` default .99, with an optional floor `min_stay`); on leaving, the
   next class is drawn in proportion to the class prior times `1 - stay`, so the class prior stays the long-run share
   of groups in each class. The regime carries over when the class changes. The default (`None`) adds no parameters,
-  and models saved before this predict as before.
+  and models saved before this predict as before. Other class-chains can subclass `ClassTransition` and implement
+  `get_matrix()`.
 
 ### Bug fixes
 

@@ -35,5 +35,5 @@ from .regime_transition import RegimeTransition, StaticTransition, StickyTransit
 from .adaptive_offset import AdaptiveOffset
 from .component import MixtureComponent, StandardRegime, STANDARD_REGIME_ID
 from .latent_class import LatentClass
-from .class_transition import StickyClassTransition
+from .class_transition import ClassTransition, StickyClassTransition
 from .model import MixtureModel

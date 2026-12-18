@@ -5,7 +5,7 @@ from typing import Sequence, Optional, Mapping, Union
 import torch
 
 from torchcast.mixture import LatentClass, MixtureComponent, StandardRegime, StickyTransition
-from torchcast.mixture.class_transition import StickyClassTransition
+from torchcast.mixture.class_transition import ClassTransition
 from torchcast.mixture.regime_transition import RegimeTransition
 
 RegimeType = Union[StandardRegime, MixtureComponent]
@@ -50,9 +50,10 @@ class MixtureModel(torch.nn.Module):
      otherwise the classes would be symmetric. Only the bookkeeping of combo-probabilities grows with ``K``: combos
      with the same observable regimes share a state-update and likelihood (see :func:`get_effective_combos`). Use
      ``Predictions.latent_class_probs`` for the posterior probability of each class.
-    :param class_transition: Optional, with ``classes``: a :class:`StickyClassTransition`, letting groups change class
-     over time. Without it (the default), a group's class is fixed, so its posterior over classes accumulates evidence
-     over all of its timesteps and can't follow a group whose behavior changes.
+    :param class_transition: Optional, with ``classes``: a :class:`ClassTransition` (e.g. a
+     :class:`StickyClassTransition`), letting groups change class over time. Without it (the default), a group's
+     class is fixed, so its posterior over classes accumulates evidence over all of its timesteps and can't follow a
+     group whose behavior changes.
     """
 
     def __init__(self,
@@ -60,7 +61,7 @@ class MixtureModel(torch.nn.Module):
                  transition: Optional[RegimeTransition] = None,
                  joseph_form: bool = True,
                  classes: Optional[Sequence[LatentClass]] = None,
-                 class_transition: Optional[StickyClassTransition] = None):
+                 class_transition: Optional[ClassTransition] = None):
         super().__init__()
         if not components:
             raise ValueError("`components` cannot be empty.")
