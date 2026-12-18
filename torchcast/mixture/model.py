@@ -258,6 +258,29 @@ class MixtureModel(torch.nn.Module):
                 shift[midx] = component.offset * multipliers[..., self._adaptive_idx[qualified_id]]
         return torch.stack(torch.broadcast_tensors(*shift), -1), torch.stack(extra_var)
 
+    def get_combo_update_weights(self,
+                                 components: tuple[str, ...],
+                                 measures: Sequence[str],
+                                 like: torch.Tensor) -> Optional[torch.Tensor]:
+        """
+        How much each measure's observation updates the state under a combo (see ``MixtureComponent``'s
+        ``update_weight``).
+
+        :param components: The ``qualified_id`` of each component that's in effect.
+        :param measures: The (observed) measures.
+        :param like: A tensor whose dtype/device to use.
+        :return: A ``(num_measures,)`` tensor of weights (1 for measures in the standard regime), or None if they're
+         all 1.
+        """
+        weights = [1.] * len(measures)
+        for qualified_id in components:
+            component = self._components_by_id[qualified_id]
+            # (getattr: components pickled before update weights existed update fully)
+            weights[measures.index(component.measure)] = getattr(component, 'update_weight', 1.)
+        if all(w == 1 for w in weights):
+            return None
+        return torch.as_tensor(weights, dtype=like.dtype, device=like.device)
+
     # adaptive offsets -------------------------------:
     # (properties rather than attributes set in ``__init__``, so that models pickled before adaptive offsets existed
     # still work; likewise the ``getattr``, for their components)

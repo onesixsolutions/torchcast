@@ -70,6 +70,15 @@ class MixtureComponent(torch.nn.Module):
     :param adaptive_offset: Experimental. Lets each group carry its own offset, a positive multiple of ``offset``
      learned from that group's history as the filter runs: an :class:`.AdaptiveOffset`, or True for its defaults.
      Default False: one offset for every group.
+    :param update_weight: How much an observation read as this regime updates the state, from 0 to 1. Default 1, a
+     full kalman update, as for the standard regime. Below 1, this regime's observations still count fully in the
+     likelihood and in the posterior over regimes, but move the state less: the weight scales the measure's kalman
+     gain (exactly, when it's the only measure observed). 0 means an observation read as this regime says nothing
+     about the state. Why: when a component's offset is relative to the state, an observation in this regime is
+     also evidence about the state, and the standard and component readings can pull the state in opposite
+     directions. With a large offset, a state that's far too high can then explain an observation as this regime,
+     which holds the state up, while the standard reading's pull down loses weight; the filter can settle in that
+     state and stay there. A weight of 0 removes this regime's pull, so the state follows the standard readings.
     """
 
     is_standard = False
@@ -81,7 +90,8 @@ class MixtureComponent(torch.nn.Module):
                  id: str,
                  predictors: Optional[Sequence[str]] = None,
                  model_mat_kwarg_name: str = 'X',
-                 adaptive_offset: Union[bool, AdaptiveOffset] = False):
+                 adaptive_offset: Union[bool, AdaptiveOffset] = False,
+                 update_weight: float = 1.0):
         super().__init__()
         if id == STANDARD_REGIME_ID:
             raise ValueError(f"'{STANDARD_REGIME_ID}' is reserved for the standard regime; pick another `id`.")
@@ -108,6 +118,11 @@ class MixtureComponent(torch.nn.Module):
         if adaptive_offset is True:
             adaptive_offset = AdaptiveOffset()
         self.adaptive_offset: Optional[AdaptiveOffset] = adaptive_offset or None
+
+        update_weight = float(update_weight)
+        if not 0 <= update_weight <= 1:
+            raise ValueError(f"`update_weight` should be between 0 and 1, got {update_weight}.")
+        self.update_weight = update_weight
 
     @property
     def qualified_id(self) -> str:
