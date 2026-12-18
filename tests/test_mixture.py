@@ -262,6 +262,34 @@ def test_update_weight_univariate(update_weight: float):
         assert torch.allclose(state.cov, expected_cov.view(1, 1, 1), atol=1e-5)
 
 
+@torch.no_grad()
+def test_update_weight_zero_with_correlated_measures():
+    # with two measures and correlated noise, a weight of 0 on one measure's regime gives the update from the other
+    # measure alone (not no update): the limit of inflating its innovation-variance is dropping it
+    kf = _make_kf(['y1', 'y2'], ['y1'])
+    kf.mixture.components[0].update_weight = 0.
+    mean = torch.tensor([[1.0, -.5]])
+    cov = torch.tensor([[[.5, .2], [.2, .4]]])
+    H = torch.eye(2).unsqueeze(0)
+    R = torch.tensor([[[.3, .15], [.15, .25]]])
+    input = torch.tensor([[-3.0, .4]])
+    state = kf._update_step(
+        input=input, mean=mean, cov=cov, measured_mean=mean, measure_mat=H, measure_cov=R,
+        combo_prior=torch.tensor([[0., 1.]]),  # (certain that y1 is in the component's regime)
+    )
+    # the update from y2 alone:
+    H2 = H[:, 1:]
+    S2 = H2 @ cov @ H2.transpose(-1, -2) + R[:, 1:, 1:]
+    K2 = cov @ H2.transpose(-1, -2) / S2
+    expected_mean = mean + (K2 @ (input[:, 1:] - mean[:, 1:]).unsqueeze(-1)).squeeze(-1)
+    expected_cov = cov - K2 @ H2 @ cov
+    assert torch.allclose(state.combo_probs, torch.tensor([[0., 1.]]), atol=1e-6)
+    assert torch.allclose(state.mean, expected_mean, atol=1e-5)
+    assert torch.allclose(state.cov, expected_cov, atol=1e-5)
+    # (and it isn't the prior: y2 still moved both states, through their covariance)
+    assert not torch.allclose(state.mean, mean, atol=1e-2)
+
+
 def test_update_weight_validation_and_old_pickles():
     with pytest.raises(ValueError, match='update_weight'):
         MixtureComponent(measure='y', offset_init=-4., prob_init=.2, id='low', update_weight=1.5)
