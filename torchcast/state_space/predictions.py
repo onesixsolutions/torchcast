@@ -1591,9 +1591,9 @@ class Predictions:
         ``adaptive_offset``, a ``(num_rows,)`` tensor (reshaped like ``like``, if given, e.g. ``(num_groups,
         num_timesteps)``).
         """
-        if self.offset_states is None or regime.qualified_id not in self.mixture._adaptive_idx:
+        if self.offset_states is None or regime.qualified_id not in self.mixture._row_offset_idx:
             return regime.offset
-        idx = self.mixture._adaptive_idx[regime.qualified_id]
+        idx = self.mixture._row_offset_idx[regime.qualified_id]
         offset = regime.offset * self._offset_multipliers_flat()[:, idx]
         return offset if like is None else offset.view(like.shape)
 

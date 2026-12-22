@@ -264,11 +264,11 @@ class MixtureModel(torch.nn.Module):
         :param components: The ``qualified_id`` of each component that's in effect.
         :param measures: The (observed) measures.
         :param like: A tensor whose dtype/device to use.
-        :param multipliers: For components with an ``adaptive_offset``: a ``(..., len(adaptive_components))`` tensor
-         of per-group multipliers on their offsets (see :func:`get_offset_multipliers`). Without it, every group gets
-         the global offset.
-        :return: Two tensors: the offset to the measured-mean, ``(num_measures,)`` or, if any component in effect is
-         adaptive, ``(..., num_measures)``; and the ``(num_measures,)`` variance to add to the measurement-noise.
+        :param multipliers: For components whose offset varies by row (an ``adaptive_offset`` or
+         ``offset_predictors``): a ``(..., len(row_offset_components))`` tensor of multipliers on their offsets (see
+         :func:`get_offset_multipliers`). Without it, every row gets the global offset.
+        :return: Two tensors: the offset to the measured-mean, ``(num_measures,)`` or, if any component in effect
+         varies by row, ``(..., num_measures)``; and the ``(num_measures,)`` variance to add to the measurement-noise.
         """
         zero = torch.zeros((), dtype=like.dtype, device=like.device)
         shift, extra_var = [zero] * len(measures), [zero] * len(measures)
@@ -276,8 +276,8 @@ class MixtureModel(torch.nn.Module):
             component = self._components_by_id[qualified_id]
             midx = measures.index(component.measure)
             shift[midx], extra_var[midx] = component.offset, component.extra_var
-            if multipliers is not None and qualified_id in self._adaptive_idx:
-                shift[midx] = component.offset * multipliers[..., self._adaptive_idx[qualified_id]]
+            if multipliers is not None and qualified_id in self._row_offset_idx:
+                shift[midx] = component.offset * multipliers[..., self._row_offset_idx[qualified_id]]
         return torch.stack(torch.broadcast_tensors(*shift), -1), torch.stack(extra_var)
 
     def get_combo_update_weights(self,
@@ -303,18 +303,77 @@ class MixtureModel(torch.nn.Module):
             return None
         return torch.as_tensor(weights, dtype=like.dtype, device=like.device)
 
-    # adaptive offsets -------------------------------:
-    # (properties rather than attributes set in ``__init__``, so that models pickled before adaptive offsets existed
-    # still work; likewise the ``getattr``, for their components)
+    # offsets that vary by row -------------------------------:
+    # A component's offset varies by group with an ``adaptive_offset``, and by group and timestep with
+    # ``offset_predictors``. Either way it's the global offset times a positive multiplier, and both ride in the
+    # ``offset_state`` that the filter carries from step to step (and that ``Predictions`` keeps): the adaptive
+    # component's running average under its ``qualified_id``, and the predictors' log-multiplier for the timestep
+    # under ``PREDICTED_OFFSET_KEY``. So the filter and the predictions only ever ask for the multipliers.
+    # (properties rather than attributes set in ``__init__``, so that models pickled before these existed still
+    # work; likewise the ``getattr``, for their components)
+    PREDICTED_OFFSET_KEY = '{}:predicted'
+
+    @property
+    def offset_predicted_components(self) -> list[MixtureComponent]:
+        """The components with ``offset_predictors``, in the order of ``components``."""
+        return [c for c in self.components if getattr(c, 'offset_predictors', None)]
+
+    @property
+    def row_offset_components(self) -> list[MixtureComponent]:
+        """The components whose offset varies by row: an ``adaptive_offset``, ``offset_predictors``, or both."""
+        varying = {c.qualified_id for c in self.adaptive_components + self.offset_predicted_components}
+        return [c for c in self.components if c.qualified_id in varying]
+
+    @property
+    def _row_offset_idx(self) -> dict[str, int]:
+        """Each row-offset component's index in ``row_offset_components`` (e.g. in a tensor of multipliers)."""
+        return {c.qualified_id: i for i, c in enumerate(self.row_offset_components)}
+
+    @property
+    def has_row_offsets(self) -> bool:
+        return bool(self.row_offset_components)
+
+    def get_predicted_offsets(self, kwargs: Mapping, num_timesteps: int) -> tuple[dict[str, torch.Tensor], set[str]]:
+        """
+        For a model's ``forward()``: what each component's ``offset_predictors`` multiply its offset by, on the log
+        scale, for every timestep.
+
+        :param kwargs: The ``forward()`` kwargs, which include the offsets' predictors.
+        :return: A dict mapping ``PREDICTED_OFFSET_KEY`` (formatted with the component's ``qualified_id``) to a
+         ``(num_groups, num_timesteps, 1)`` tensor, for merging into the ``offset_state`` a timestep at a time; and
+         the kwargs used.
+        """
+        out, used = {}, set()
+        for component in self.offset_predicted_components:
+            name = component.offset_model_mat_kwarg_name
+            key = f'{component.id}__{name}'
+            if key not in kwargs:
+                key = name
+            if key not in kwargs:
+                raise TypeError(
+                    f"MixtureComponent '{component.id}' has offset_predictors, so expected a `{name}` (or "
+                    f"`{component.id}__{name}`) keyword-argument."
+                )
+            X = kwargs[key]
+            if X.ndim != 3 or X.shape[-1] != len(component.offset_predictors):
+                raise ValueError(
+                    f"Expected `{key}` to have shape (num_groups, num_timesteps, {len(component.offset_predictors)}) "
+                    f"for MixtureComponent '{component.id}', got {tuple(X.shape)}."
+                )
+            if X.shape[1] < num_timesteps:
+                raise ValueError(
+                    f"The offset predictors of MixtureComponent '{component.id}' have {X.shape[1]} timesteps, but "
+                    f"expected (at least) {num_timesteps}."
+                )
+            log_multiplier = component.get_log_offset_multiplier(X).unsqueeze(-1)
+            out[self.PREDICTED_OFFSET_KEY.format(component.qualified_id)] = log_multiplier
+            used.add(key)
+        return out, used
+
     @property
     def adaptive_components(self) -> list[MixtureComponent]:
         """The components with an ``adaptive_offset``, in the order of ``components``."""
         return [c for c in self.components if getattr(c, 'adaptive_offset', None) is not None]
-
-    @property
-    def _adaptive_idx(self) -> dict[str, int]:
-        """Each adaptive component's index in ``adaptive_components`` (e.g. in a tensor of multipliers)."""
-        return {c.qualified_id: i for i, c in enumerate(self.adaptive_components)}
 
     @property
     def has_adaptive_offsets(self) -> bool:
@@ -326,9 +385,10 @@ class MixtureModel(torch.nn.Module):
         global offset).
 
         :return: A dict mapping each adaptive component's ``qualified_id`` to its ``(num_groups, 2)`` state; or None if
-         no component is adaptive.
+         no component's offset varies by row. With ``offset_predictors`` only, the dict starts empty: the filter adds
+         each timestep's predicted part.
         """
-        if not self.has_adaptive_offsets:
+        if not self.has_row_offsets:
             return None
         return {
             c.qualified_id: c.adaptive_offset.get_initial_state(num_groups, like=like) for c in self.adaptive_components
@@ -336,16 +396,24 @@ class MixtureModel(torch.nn.Module):
 
     def get_offset_multipliers(self, offset_state: Optional[dict[str, torch.Tensor]]) -> Optional[torch.Tensor]:
         """
-        :param offset_state: A state from :func:`get_initial_offset_state` or :func:`update_offset_state`; its
-         tensors can have any leading dims, e.g. ``(num_groups, num_timesteps, 2)``.
-        :return: A ``(..., len(adaptive_components))`` tensor of multipliers on the adaptive components' offsets (for
-         :func:`get_combo_offsets`); or None if ``offset_state`` is None.
+        :param offset_state: A state from :func:`get_initial_offset_state` or :func:`update_offset_state`, with the
+         timestep's predicted part if any component has ``offset_predictors``; its tensors can have any leading dims,
+         e.g. ``(num_groups, num_timesteps, 2)``.
+        :return: A ``(..., len(row_offset_components))`` tensor of multipliers on those components' offsets (for
+         :func:`get_combo_offsets`): the group's adaptive multiple, times what the predictors multiply the offset by.
+         None if ``offset_state`` is None.
         """
         if offset_state is None:
             return None
-        return torch.stack(
-            [c.adaptive_offset.get_multiplier(offset_state[c.qualified_id]) for c in self.adaptive_components], -1
-        )
+        multipliers = []
+        for c in self.row_offset_components:
+            parts = []
+            if getattr(c, 'adaptive_offset', None) is not None:
+                parts.append(c.adaptive_offset.get_multiplier(offset_state[c.qualified_id]))
+            if getattr(c, 'offset_predictors', None):
+                parts.append(offset_state[self.PREDICTED_OFFSET_KEY.format(c.qualified_id)][..., 0].exp())
+            multipliers.append(parts[0] if len(parts) == 1 else parts[0] * parts[1])
+        return torch.stack(torch.broadcast_tensors(*multipliers), -1)
 
     def update_offset_state(self,
                             offset_state: dict[str, torch.Tensor],
@@ -357,6 +425,8 @@ class MixtureModel(torch.nn.Module):
         One step of each adaptive component's per-group running average, after the update-step. Each group's reading
         is its residual from the standard regime's (predicted) measured-mean, as a multiple of the component's global
         offset; it counts in proportion to the posterior probability that the observation came from this component.
+        With ``offset_predictors``, the reading is a multiple of the offset the predictors give for this timestep, so
+        the running average holds what they leave unexplained.
 
         :param offset_state: The state before this step.
         :param input: The ``(num_groups, num_measures)`` observations (nan where unobserved).
@@ -366,7 +436,7 @@ class MixtureModel(torch.nn.Module):
         :param measures: The model's measures (the columns of ``input``).
         :return: The new state.
         """
-        out = {}
+        out = dict(offset_state)
         for component in self.adaptive_components:
             midx = measures.index(component.measure)
             k = self.mixture_measures.index(component.measure)
@@ -378,6 +448,9 @@ class MixtureModel(torch.nn.Module):
             observed = ~torch.isnan(input[:, midx])
             weight = (combo_post @ self.repeat_per_class(in_regime)) * observed
             reading = (input[:, midx].nan_to_num() - measured_mean[:, midx]) / component.offset
+            predicted = offset_state.get(self.PREDICTED_OFFSET_KEY.format(component.qualified_id))
+            if predicted is not None:
+                reading = reading / predicted[:, 0].exp()
             out[component.qualified_id] = component.adaptive_offset.update(
                 offset_state[component.qualified_id], reading=reading, weight=weight
             )
