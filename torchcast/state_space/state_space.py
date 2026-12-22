@@ -252,6 +252,11 @@ class StateSpaceModel(torch.nn.Module):
         )
         used_keys.update(mixture_keys)
         offset_state = self._prepare_offset_state(init_offset_state, num_groups=num_groups, like=meanu)
+        # (what mixture components' ``offset_predictors`` multiply their offsets by: known for every timestep)
+        predicted_offsets = {}
+        if self.mixture is not None:
+            predicted_offsets, offset_keys = self.mixture.get_predicted_offsets(kwargs, num_timesteps=out_timesteps)
+            used_keys.update(offset_keys)
         unused_kwargs = set(kwargs) - used_keys
         if unused_kwargs:
             raise RuntimeError(f"Unexpected kwargs in {type(self).__name__}.forward(): {set(unused_kwargs)})")
@@ -284,6 +289,8 @@ class StateSpaceModel(torch.nn.Module):
             scale1s.append(scaling1step)
             scaling_states1.append(self._get_scaling_state(scaling1step, num_groups, like=mean1step))
             combo1s.append(combo_prior)
+            if predicted_offsets:
+                offset_state = {**offset_state, **{k: v[:, t] for k, v in predicted_offsets.items()}}
             offset_states1.append(offset_state)
 
             combo_post = combo_prior  # unless updated below
@@ -380,6 +387,8 @@ class StateSpaceModel(torch.nn.Module):
                         combops[tu_h] = combop
                         scalingps[tu_h] = scaling_states1[t1]
                         offsetps[tu_h] = offset_states1[t1]
+                        if predicted_offsets:  # (the adaptive part is as of ``t1``; the predicted part is ``tu_h``'s)
+                            offsetps[tu_h] = {**offsetps[tu_h], **{k: v[:, tu_h] for k, v in predicted_offsets.items()}}
                         measure_covs[tu_h] = self._apply_cov_scaling(measure_covs[tu_h], scaling)
                     else:
                         # n_step>1 generally should only assign to meanps when tu_h = tu + n_step;
@@ -702,16 +711,25 @@ class StateSpaceModel(torch.nn.Module):
         """
         For models whose mixture components have an ``adaptive_offset``: their per-group state for the first step,
         continued from ``initial_state`` if it carries one (e.g. from ``get_state_at_times()``), otherwise fresh.
+        What ``offset_predictors`` contribute isn't continued: it's recomputed from this call's predictors.
 
-        :return: A dict of ``(num_groups, 2)`` tensors (see :class:`.AdaptiveOffset`); None without adaptive offsets.
+        :return: A dict of ``(num_groups, 2)`` tensors (see :class:`.AdaptiveOffset`), empty if offsets vary by row
+         only through ``offset_predictors``; None if no component's offset varies by row.
         """
-        if self.mixture is None or not self.mixture.has_adaptive_offsets:
+        if self.mixture is None or not self.mixture.has_row_offsets:
             if init_offset_state is not None:
-                raise ValueError("`initial_state` has an `offset_state`, but this model has no adaptive offsets.")
+                raise ValueError(
+                    "`initial_state` has an `offset_state`, but this model has no adaptive offsets or offset "
+                    "predictors."
+                )
             return None
         if init_offset_state is None:
             return self.mixture.get_initial_offset_state(num_groups, like=like)
         expected = {c.qualified_id for c in self.mixture.adaptive_components}
+        predicted = {
+            self.mixture.PREDICTED_OFFSET_KEY.format(c.qualified_id) for c in self.mixture.offset_predicted_components
+        }
+        init_offset_state = {k: v for k, v in init_offset_state.items() if k not in predicted}
         if set(init_offset_state) != expected:
             raise ValueError(
                 f"`initial_state.offset_state` has {sorted(init_offset_state)}, but expected {sorted(expected)}."

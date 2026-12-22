@@ -67,9 +67,20 @@ class MixtureComponent(torch.nn.Module):
      horizon too: the combo-prior for each timestep uses that timestep's predictors.
     :param model_mat_kwarg_name: The name of the ``forward()`` keyword-argument with the predictors (as for
      ``LinearModel``). Default 'X'.
+    :param offset_predictors: Optional names of predictors of the size of the component's offset. Use them when how
+     far this regime sits from the standard one depends on something you observe, e.g. a treatment that makes low
+     observations less low. Each has a learned coefficient, and the offset is ``offset * exp(X @ coefs)``: the
+     predictors stretch or shrink the gap to the standard regime, and never flip its sign. Without them, the only
+     way a predictor can move this regime's observations is through the standard regime's mean, which moves both
+     regimes alike. The predictors are passed to ``forward()`` as a ``(num_groups, num_timesteps,
+     len(offset_predictors))`` tensor, ``offset_X`` or ``{id}__offset_X`` (see ``offset_model_mat_kwarg_name``), and
+     need to cover the forecast horizon.
+    :param offset_model_mat_kwarg_name: The name of the ``forward()`` keyword-argument with the offset's predictors.
+     Default 'offset_X'.
     :param adaptive_offset: Experimental. Lets each group carry its own offset, a positive multiple of ``offset``
      learned from that group's history as the filter runs: an :class:`.AdaptiveOffset`, or True for its defaults.
-     Default False: one offset for every group.
+     Default False: one offset for every group. With ``offset_predictors`` too, the group's multiple is learned from
+     its history after dividing out what the predictors explain.
     :param update_weight: How much an observation read as this regime updates the state, from 0 to 1. Default 1, a
      full kalman update, as for the standard regime. Below 1, this regime's observations still count fully in the
      likelihood and in the posterior over regimes, but move the state less: the weight scales the measure's kalman
@@ -91,7 +102,9 @@ class MixtureComponent(torch.nn.Module):
                  predictors: Optional[Sequence[str]] = None,
                  model_mat_kwarg_name: str = 'X',
                  adaptive_offset: Union[bool, AdaptiveOffset] = False,
-                 update_weight: float = 1.0):
+                 update_weight: float = 1.0,
+                 offset_predictors: Optional[Sequence[str]] = None,
+                 offset_model_mat_kwarg_name: str = 'offset_X'):
         super().__init__()
         if id == STANDARD_REGIME_ID:
             raise ValueError(f"'{STANDARD_REGIME_ID}' is reserved for the standard regime; pick another `id`.")
@@ -114,6 +127,14 @@ class MixtureComponent(torch.nn.Module):
         self.coefs = None
         if self.predictors:
             self.coefs = torch.nn.Parameter(torch.zeros(len(self.predictors)))
+
+        if isinstance(offset_predictors, str):
+            raise ValueError("`offset_predictors` should be a list of strings, not a string.")
+        self.offset_predictors = list(offset_predictors or [])
+        self.offset_model_mat_kwarg_name = offset_model_mat_kwarg_name
+        self.offset_coefs = None
+        if self.offset_predictors:
+            self.offset_coefs = torch.nn.Parameter(torch.zeros(len(self.offset_predictors)))
 
         if adaptive_offset is True:
             adaptive_offset = AdaptiveOffset()
@@ -139,6 +160,13 @@ class MixtureComponent(torch.nn.Module):
         if X is None:
             raise ValueError(f"MixtureComponent '{self.id}' has predictors, so needs `X` for its base-rate.")
         return self.logit + X @ self.coefs
+
+    def get_log_offset_multiplier(self, X: torch.Tensor) -> torch.Tensor:
+        """
+        :param X: A ``(..., len(offset_predictors))`` tensor.
+        :return: The log of what the ``offset_predictors`` multiply the offset by, with shape ``X.shape[:-1]``.
+        """
+        return X @ self.offset_coefs
 
     @property
     def extra_var(self) -> torch.Tensor:
